@@ -174,6 +174,41 @@ def labels(qids, batch=300):
     return out
 
 
+# original language -> region; None = decided by the production countries
+LANG_REGION = {}
+for n in ["Japanese", "Korean", "Mandarin Chinese", "Chinese", "Cantonese", "Standard Chinese", "Thai",
+          "Indonesian", "Tagalog", "Filipino", "Vietnamese", "Malay", "Mongolian", "Taiwanese Hokkien"]:
+    LANG_REGION[n] = "eastasia"
+for n in ["Hindi", "Tamil", "Telugu", "Malayalam", "Kannada", "Bengali", "Marathi", "Punjabi", "Urdu",
+          "Persian", "Gujarati", "Nepali", "Sinhala", "Hindustani"]:
+    LANG_REGION[n] = "southasia"
+for n in ["French", "German", "Italian", "Swedish", "Danish", "Norwegian", "Finnish", "Dutch", "Polish", "Czech",
+          "Hungarian", "Russian", "Greek", "Romanian", "Serbian", "Croatian", "Ukrainian", "Turkish", "Hebrew",
+          "Icelandic", "Slovak", "Slovene", "Bulgarian", "Estonian", "Latvian", "Lithuanian", "Georgian",
+          "Catalan", "Basque", "Galician", "Bosnian", "Serbo-Croatian", "Flemish", "Swiss German", "Yiddish"]:
+    LANG_REGION[n] = "europe"
+LATAM_COUNTRIES = {c for c, r in REGION_OF.items() if r == "latam"}
+
+
+def origin_region(f):
+    regions = [REGION_OF[c] for c in f["c"] if c in REGION_OF]
+    by_country = max(set(regions), key=regions.count) if regions else ("other" if f["c"] else "us")
+    langs = f.get("langs") or []
+    if "English" in langs and "us" in regions:  # Bridge of Spies has German dialogue, still American
+        return "us"
+    lang =langs[0] if len(langs) == 1 else next((l for l in langs if l != "English"), langs[0] if langs else None)
+    if lang in LANG_REGION:
+        return LANG_REGION[lang]
+    if lang in ("Spanish", "Portuguese"):
+        return "latam" if f["c"] & LATAM_COUNTRIES else "europe"
+    if lang == "English" or lang is None:
+        # English-language: American unless it's a UK/Commonwealth film without a US producer
+        if "us" in regions or not regions:
+            return "us"
+        return "uk" if "uk" in regions else by_country
+    return by_country
+
+
 def main():
     print(f"min sitelinks: {MIN_SITELINKS}")
 
@@ -283,6 +318,20 @@ def main():
         means = [sum(x) / len(x) for x in srcs.values()]
         films[q]["score"] = round(100 * sum(means) / len(means))
 
+    # Original language decides the film culture far better than co-production countries
+    # (Bridge of Spies has an Indian co-producer, but it's an American film).
+    print("languages ...")
+    film_langs = per_film(films, """
+    SELECT ?f ?lang WHERE {{
+      VALUES ?f {{ {vals} }}
+      ?f wdt:P364 ?lang.
+    }}""")
+    llabel = labels({qid(v(b, "lang")) for b in film_langs})
+    for b in film_langs:
+        q, ll = qid(v(b, "f")), llabel.get(qid(v(b, "lang")))
+        if q in films and ll:
+            films[q].setdefault("langs", []).append(ll)
+
     print("awards ...")
     for prop, key in (("P166", "aw"), ("P1411", "nom")):
         for b in per_film(films, f"""
@@ -299,13 +348,7 @@ def main():
     for f in films.values():
         if f["y"] < 1915 or f["y"] > 2027:
             continue
-        regions = [REGION_OF[c] for c in f["c"] if c in REGION_OF]
-        region = max(set(regions), key=regions.count) if regions else ("other" if f["c"] else "us")
-        # US co-productions stay American, unless the partner is a distinct film culture
-        # (a US co-production of a Korean or Mexican film is still Korean / Mexican)
-        distinct = [r for r in regions if r in ("eastasia", "southasia", "latam", "other")]
-        if "us" in regions:
-            region = max(set(distinct), key=distinct.count) if distinct else "us"
+        region = origin_region(f)
         g = sorted(f["g"])
         if not g:
             g = ["drama"]

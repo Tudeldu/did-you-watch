@@ -71,6 +71,11 @@ export function buildProfile(cat, state) {
     if (s > 0.2) pos.push({ idx: m.idx, w: s, rated: true });
     else if (s < -0.2) neg.push({ idx: m.idx, w: -s, rated: true });
   }
+  // calibration picks ("films you really loved") count as strong likes until placed on the ladder
+  for (const id of Object.keys(state.favorites || {})) {
+    const m = cat.byId.get(id); if (!m || scores.has(id)) continue;
+    pos.push({ idx: m.idx, w: 0.9, rated: true });
+  }
   // weak signals: "I'll watch it" is a mild like, "not for me" a mild dislike
   for (const { id, w } of signals(state)) {
     const m = cat.byId.get(id); if (!m || scores.has(id)) continue;
@@ -80,19 +85,50 @@ export function buildProfile(cat, state) {
   const k = rated < 3 ? 1 : Math.min(7, Math.round(Math.sqrt(rated / 1.5)));
   const clusters = pos.length ? kmeansWeighted(pos, Math.min(k, pos.length), cat, rng(7 + pos.length)) : [];
   clusters.sort((a, b) => b.mass - a.mass);
-  return { scores, pos, neg, clusters, nRated: scores.size };
+  const nFav = Object.keys(state.favorites || {}).filter((id) => !scores.has(id)).length;
+  return { scores, pos, neg, clusters, nRated: scores.size + nFav };
 }
 
 // ------------------------------------------------------------ recommending
 export function recommend(cat, state, profile, opts = {}) {
   const rand = opts.rand || Math.random;
   const exclude = excludedIds(state);
-  const nRated = profile.nRated;
-  const pExplore = profile.clusters.length === 0 ? 1 : Math.max(0.15, 0.95 - nRated * 0.06);
-  const mode = opts.mode || (opts.cluster ? 'exploit' : null) || (rand() < pExplore ? 'explore' : 'exploit');
+  const n = profile.nRated;
+  // Of what's left after random picks: explore (map new ground) vs exploit (your clusters)
+  const pExplore = profile.clusters.length === 0 ? 1 : Math.max(0.15, 0.8 - n * 0.04);
+  let mode = opts.mode || (opts.cluster ? 'exploit' : null);
+  if (!mode) mode = rand() < randomShare(n) ? 'random' : rand() < pExplore ? 'explore' : 'exploit';
   // films whose poster is already loaded are preferred among near-equal picks (no visible loading)
   const ready = opts.isReady || (() => true);
+  if (mode === 'random') return randomAcclaimed(cat, exclude, rand, ready);
   return mode === 'explore' ? explore(cat, state, profile, exclude, rand, ready) : exploit(cat, profile, exclude, rand, opts.cluster, ready);
+}
+
+/**
+ * Share of proposals that ignore your profile entirely and pick a random highly rated film.
+ * Stops one early like (say, an anime film) from taking over before the profile has breadth.
+ */
+export function randomShare(nWatched) {
+  if (nWatched <= 10) return 0.5;
+  if (nWatched <= 15) return 0.4;
+  if (nWatched <= 20) return 0.3;
+  if (nWatched <= 30) return 0.2;
+  return 0.1;
+}
+
+/** Highly rated, reasonably well-known films: the pool for random picks. */
+export function acclaimedPool(cat, exclude) {
+  return cat.movies.filter((m) => m.acclaim >= 0.8 && m.fameP >= 0.35 && !exclude.has(m.id));
+}
+
+function randomAcclaimed(cat, exclude, rand, ready) {
+  const pool = acclaimedPool(cat, exclude);
+  if (!pool.length) return null;
+  // usually take one whose poster is already loaded (the app pre-warms a random handful)
+  const warm = pool.filter(ready);
+  const from = warm.length && rand() < 0.9 ? warm : pool;
+  const movie = from[Math.floor(rand() * from.length)];
+  return { movie, mode: 'random', reason: 'A random, highly rated pick.', alternates: [] };
 }
 
 export function excludedIds(state) {
@@ -101,6 +137,7 @@ export function excludedIds(state) {
   Object.keys(state.seen).forEach((id) => ex.add(id));
   state.watch.forEach((w) => ex.add(w.id));
   Object.keys(state.skipped).forEach((id) => ex.add(id)); // "not interested" is permanent
+  Object.keys(state.favorites || {}).forEach((id) => ex.add(id));
   state.history.slice(-40).forEach((h) => ex.add(h.id));
   return ex;
 }

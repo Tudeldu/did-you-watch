@@ -7,7 +7,9 @@ export const MID_TOP = '|mid-top';
 export const MID_BOT = '|mid-bottom';
 const KEY = 'did-you-watch.v1';
 
-const fresh = () => ({ v: 1, ranking: [MID_TOP, MID_BOT], seen: {}, skipped: {}, watch: [], history: [], ratedAt: {} });
+// favorites: films picked in calibration as "really loved" (strong likes until placed on the ladder)
+// calibrated: when calibration was done or skipped (null = show it)
+const fresh = () => ({ v: 1, ranking: [MID_TOP, MID_BOT], seen: {}, skipped: {}, watch: [], history: [], ratedAt: {}, favorites: {}, calibrated: null });
 
 export function load() {
   try {
@@ -64,11 +66,13 @@ export function placeAt(state, id, gap) {
   state.ratedAt[id] = Date.now();
   delete state.seen[id];
   delete state.skipped[id];
+  delete state.favorites[id];
   state.watch = state.watch.filter((w) => w.id !== id);
 }
 
 export function unrate(state, id) {
   state.ranking = state.ranking.filter((x) => x !== id);
+  delete state.favorites[id];
   delete state.ratedAt[id];
 }
 

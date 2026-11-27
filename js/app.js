@@ -1,7 +1,7 @@
 import { loadCatalog } from './data.js';
 import * as store from './store.js';
 import { MID_TOP, MID_BOT } from './store.js';
-import { buildProfile, recommend, describeCluster, pca2, rng, escapeHtml as esc } from './recommender.js';
+import { buildProfile, recommend, describeCluster, pca2, rng, acclaimedPool, excludedIds, escapeHtml as esc } from './recommender.js';
 import { getSummary, cachedSummary, hasSummary, prefetch, preloadImages, wikiTitle } from './wiki.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -34,7 +34,7 @@ let undoSnapshot = null;
 
 function refreshProfile() {
   profile = buildProfile(cat, state);
-  const rated = state.ranking.length - 2;
+  const rated = state.ranking.length - 2 + Object.keys(state.favorites).length;
   $('#count-rated').textContent = rated || '';
   $('#count-next').textContent = state.watch.length || '';
 }
@@ -60,7 +60,7 @@ const go = (tab) => { if (location.hash === `#${tab}`) route(); else location.ha
 function onKey(e) {
   if (e.target.matches('input, textarea')) return;
   if (!$('#sheet').hidden) { if (e.key === 'Escape') closeSheet(); return; }
-  if ($('#view-watch').hidden || !current) return;
+  if ($('#view-watch').hidden || !current || !state.calibrated) return;
   const k = e.key.toLowerCase();
   if (k === 'y') (stage === 'ask' ? answerYes : tryIt)();
   if (k === 'n') (stage === 'ask' ? answerNo : passOn)();
@@ -132,6 +132,9 @@ function warmUpcoming() {
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 30));
   const warm = (list) => prefetch(list).then(() => preloadImages(list));
   if (current?.alternates) warm(current.alternates.slice(0, 8));
+  // a random handful of the acclaimed pool, so random picks have their poster ready as well
+  const pool = acclaimedPool(cat, excludedIds(state));
+  warm(Array.from({ length: Math.min(6, pool.length) }, () => pool[Math.floor(Math.random() * pool.length)]));
   // one recommendation pass per idle slot, so a tap is never stuck behind this work
   const tasks = [{ mode: 'explore' }, ...profile.clusters.map((c) => ({ cluster: c }))];
   const step = () => {
@@ -143,8 +146,74 @@ function warmUpcoming() {
   idle(step);
 }
 
+// ================================================================= calibration
+/**
+ * The 3 highest-rated films of every genre, deduplicated, shuffled. Limited to the most widely known
+ * films since 1970: critic scores alone surface 1920s silent classics few people have seen.
+ */
+function calibrationSet() {
+  const taken = new Set([...state.ranking, ...Object.keys(state.favorites)]);
+  const out = [];
+  cat.genres.forEach((g, gi) => {
+    cat.movies
+      .filter((m) => m.g.includes(gi) && m.s != null && m.fameP >= 0.85 && m.y >= 1970 && !taken.has(m.id))
+      .sort((a, b) => b.s - a.s || b.f - a.f)
+      .slice(0, 3)
+      .forEach((m) => { taken.add(m.id); out.push(m); });
+  });
+  for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
+  return out;
+}
+
+let calib = null; // { films, picked: Set }
+function renderCalibration(v) {
+  if (!calib) calib = { films: calibrationSet(), picked: new Set() };
+  const n = calib.picked.size;
+  v.innerHTML = `
+    <section class="calib">
+      <div class="calib-head">
+        <p class="eyebrow">Let’s calibrate</p>
+        <h1>Which of these did you <em>really</em> love?</h1>
+        <p class="muted">Pick only the films you truly loved — the ones you’d happily watch again. Leave out anything you
+          just liked, didn’t like or haven’t seen: films you don’t pick have no effect at all. Pick as many as you want.</p>
+      </div>
+      <ul class="calib-grid">${calib.films.map((m) => `
+        <li><button class="calib-tile ${calib.picked.has(m.id) ? 'on' : ''}" data-id="${m.id}" aria-pressed="${calib.picked.has(m.id)}">
+          ${posterHtml(m, 'grid')}<span class="calib-check" aria-hidden="true">♥</span>
+          <span class="calib-title">${esc(m.t)}</span><span class="calib-year">${m.y}</span>
+        </button></li>`).join('')}
+      </ul>
+      <div class="calib-bar">
+        <button class="btn yes" id="calib-done" ${n ? '' : 'disabled'}>${n ? `I loved ${n === 1 ? 'this one' : `these ${n}`}` : 'Tap the films you loved'}</button>
+        <button class="btn ghost" id="calib-skip">Nothing here I love — skip</button>
+      </div>
+    </section>`;
+  $$('.calib-tile', v).forEach((b) => {
+    b.onclick = () => {
+      const id = b.dataset.id;
+      calib.picked.has(id) ? calib.picked.delete(id) : calib.picked.add(id);
+      b.classList.toggle('on'); b.setAttribute('aria-pressed', calib.picked.has(id));
+      const k = calib.picked.size, done = $('#calib-done');
+      done.disabled = !k; done.textContent = k ? `I loved ${k === 1 ? 'this one' : `these ${k}`}` : 'Tap the films you loved';
+    };
+  });
+  $('#calib-done').onclick = () => finishCalibration([...calib.picked]);
+  $('#calib-skip').onclick = () => finishCalibration([]);
+  hydrate(v);
+}
+
+function finishCalibration(ids) {
+  const now = Date.now();
+  ids.forEach((id) => { state.favorites[id] = now; });
+  state.calibrated = now;
+  calib = null;
+  commit();
+  nextProposal(); renderWatch(); window.scrollTo(0, 0);
+}
+
 function renderWatch() {
   const v = $('#view-watch');
+  if (!state.calibrated) { renderCalibration(v); return; }
   if (!current) {
     v.innerHTML = `<div class="empty"><h2>You’ve been through the whole catalog.</h2><p class="muted">Impressive. Clear your “not interested” films in settings to see them again.</p></div>`;
     return;
@@ -344,6 +413,7 @@ function renderPortfolio() {
   const r = state.ranking, top = r.indexOf(MID_TOP), bot = r.indexOf(MID_BOT);
   const nLiked = top, nMid = bot - top - 1, nDis = r.length - bot - 1;
   const total = nLiked + nMid + nDis;
+  const favs = Object.keys(state.favorites).map((id) => cat.byId.get(id)).filter(Boolean);
 
   const row = (id, n) => {
     const m = cat.byId.get(id); if (!m) return '';
@@ -354,7 +424,7 @@ function renderPortfolio() {
   v.innerHTML = `
     <div class="page-head">
       <h1>Your portfolio</h1>
-      <p class="muted">${total ? `${total} film${total === 1 ? '' : 's'} rated · <span class="c-like">${nLiked} liked</span> · <span class="c-mid">${nMid} mid</span> · <span class="c-dis">${nDis} not for you</span>` : 'Nothing rated yet — answer a few “Did you watch?” questions and your portfolio builds itself.'}</p>
+      <p class="muted">${favs.length ? `${favs.length} loved in calibration · ` : ''}${total ? `${total} film${total === 1 ? '' : 's'} rated · <span class="c-like">${nLiked} liked</span> · <span class="c-mid">${nMid} mid</span> · <span class="c-dis">${nDis} not for you</span>` : favs.length ? 'nothing on the ladder yet' : 'Nothing rated yet — answer a few “Did you watch?” questions and your portfolio builds itself.'}</p>
     </div>
 
     <div class="add-box">
@@ -362,7 +432,7 @@ function renderPortfolio() {
       <ul id="search-results" class="search-results"></ul>
     </div>
 
-    ${total >= 3 ? `
+    ${total + favs.length >= 3 ? `
     <section class="panel">
       <h2>Taste map</h2>
       <p class="muted small">Every film in the catalog sits in a 30-dimensional space (genres, era, runtime, fame, awards, origin). This is a 2-D shadow of it. Rings are your taste clusters.</p>
@@ -380,6 +450,13 @@ function renderPortfolio() {
           <button class="btn small ghost" data-cluster="${i}">Find me one like these</button>
         </div>`;
       }).join('')}</div>
+    </section>` : ''}
+
+    ${favs.length ? `
+    <section class="panel">
+      <h2>Films you loved</h2>
+      <p class="muted small">From calibration — they already count as strong likes. Tap one to give it its exact spot on the ladder.</p>
+      <ul class="fav-list">${favs.map((m) => `<li class="prow" data-id="${m.id}">${posterHtml(m, 'tiny')}<span class="row-title">${esc(m.t)}</span><span class="row-year">${m.y}</span></li>`).join('')}</ul>
     </section>` : ''}
 
     ${total ? `
@@ -405,7 +482,7 @@ function renderPortfolio() {
     b.onclick = () => { nextProposal({ cluster: profile.clusters[+b.dataset.cluster] }); go('watch'); };
   });
   setupSearch();
-  if (total >= 3) drawMap();
+  if (total + favs.length >= 3) drawMap();
   hydrate(v);
 }
 
@@ -463,7 +540,8 @@ function drawMap() {
 
   // axes come from a fixed slice of the catalog, so the map doesn't jump around as you rate
   const pca = mapPca();
-  const rated = [...profile.scores].map(([id, s]) => ({ m: cat.byId.get(id), s })).filter((x) => x.m);
+  const rated = [...profile.scores, ...Object.keys(state.favorites).map((id) => [id, 0.9])]
+    .map(([id, s]) => ({ m: cat.byId.get(id), s })).filter((x) => x.m);
   const ratedPts = rated.map((x) => ({ ...x, p: pca.project(cat.vec(x.m.idx)) }));
   const all = [...pca.pts, ...ratedPts.map((x) => x.p)];
   const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
@@ -554,6 +632,7 @@ function renderSettings() {
         <label class="btn ghost small">Import backup<input type="file" id="file-import" accept="application/json" hidden></label>
         ${nSkip ? `<button class="btn ghost small" id="btn-unskip">Clear ${nSkip} “not interested”</button>` : ''}
         ${nSeen ? `<button class="btn ghost small" id="btn-unseen">Forget ${nSeen} “can’t remember”</button>` : ''}
+        <button class="btn ghost small" id="btn-recal">Calibrate again</button>
         <button class="btn ghost small danger" id="btn-reset">Reset everything</button>
       </div>
     </section>
@@ -579,6 +658,7 @@ function renderSettings() {
   };
   const unskip = $('#btn-unskip'); if (unskip) unskip.onclick = () => { snapshot(); state.skipped = {}; commit(); renderSettings(); toast('Cleared.'); };
   const unseen = $('#btn-unseen'); if (unseen) unseen.onclick = () => { snapshot(); state.seen = {}; commit(); renderSettings(); toast('Cleared.'); };
+  $('#btn-recal').onclick = () => { state.calibrated = null; calib = null; store.save(state); go('watch'); };
   $('#btn-reset').onclick = () => {
     if (!confirm('Delete your whole portfolio, Up next list and history from this browser?')) return;
     snapshot(); state = store.reset(); refreshProfile(); nextProposal(); toast('Everything reset.'); renderSettings();
