@@ -38,7 +38,7 @@ const movies = {
     <p>Every film is a point in a <b>30-dimensional taste space</b>: 19 genre axes, era, runtime, fame (how widely it’s known), prestige (awards &amp; nominations) and region of origin.</p>
     <h2>Data</h2>
     <p>${cat.movies.length.toLocaleString()} films from <a href="https://www.wikidata.org" target="_blank" rel="noopener">Wikidata</a> (CC0), built ${esc(cat.built || '')}.
-    Watch counts are English Wikipedia page views over the last 60 days. Posters and plots load live from Wikipedia.</p>`,
+    The watch count blends recent English Wikipedia page views (60 days) with long-term reach (number of Wikipedia language editions). Posters and plots load live from Wikipedia.</p>`,
 };
 
 // ---------------------------------------------------------------- anime

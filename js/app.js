@@ -153,14 +153,14 @@ function calibrationUnits() {
   const units = [];
   cat.series.forEach((sr) => {
     if (sr.films.every((m) => rated.has(m.id))) return;
-    const views = sr.films.reduce((a, m) => a + (m.v || 0), 0) / sr.films.length;
+    const views = sr.films.reduce((a, m) => a + m.viewsP, 0) / sr.films.length; // watch count (percentile)
     units.push({ key: `s:${sr.id}`, films: sr.films, cover: sr.films[0], title: sr.t,
       sub: `${sr.films.length} ${media.seriesPart} · ${sr.films[0].y}–${sr.films[sr.films.length - 1].y}`,
       views, genres: new Set(sr.films.flatMap((m) => m.g)) });
   });
   cat.movies.forEach((m) => {
     if (m.series != null || rated.has(m.id) || media.calibExclude(m)) return;
-    units.push({ key: m.id, films: [m], cover: m, title: m.t, sub: String(m.y), views: m.v || 0, genres: new Set(m.g) });
+    units.push({ key: m.id, films: [m], cover: m, title: m.t, sub: String(m.y), views: m.viewsP, genres: new Set(m.g) });
   });
   return units.sort((a, b) => b.views - a.views);
 }

@@ -84,9 +84,10 @@ GENRE_RULES = [
     (r"anim|anime|stop-motion|cartoon|computer-generated", ["animation"]),
     (r"comed|parody|satir|farce|spoof|slapstick|mockumentary|humor", ["comedy"]),
     (r"crime|gangster|heist|neo-noir|film noir|mafia|yakuza|caper|prison|detective|police", ["crime"]),
-    (r"documentar|docudrama|concert film", ["documentary"]),
+    (r"(?<!pseudo-)(?<!pseudo )(?<!mock)documentary|concert film", ["documentary"]),  # not docudrama / found footage
+    (r"docudrama", ["drama", "history"]),
     (r"drama|melodrama|coming-of-age|tragedy|legal|sports film|social", ["drama"]),
-    (r"family|children|christmas|teen", ["family"]),
+    (r"family|children", ["family"]),  # "Christmas film" / "teen film" put Eyes Wide Shut and Carrie here
     (r"fantasy|fairy|sword and sorcery|supernatural|magic|myth", ["fantasy"]),
     (r"histor|biograph|biopic|period|epic|sword-and-sandal|costume", ["history"]),
     (r"horror|slasher|zombie|vampire|monster|splatter|gore|found footage|giallo|werewolf", ["horror"]),

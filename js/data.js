@@ -67,7 +67,9 @@ export async function loadCatalog(url = 'data/movies.json') {
     for (const g of m.g) X[o + OFF.genre + g] = gw;
     m.fameP = fameP(Math.log(m.f));
     m.yearP = yearP(m.y);
-    m.viewsP = m.v != null ? viewsP(Math.log1p(m.v)) : 0.3;
+    // watch count: half recent interest (60-day page views), half long-term reach (Wikipedia editions);
+    // page views alone follow the season (Halloween pushes horror) and miss evergreen classics
+    m.viewsP = 0.5 * (m.v != null ? viewsP(Math.log1p(m.v)) : 0.3) + 0.5 * m.fameP;
     // acclaim (critic/audience scores + awards). NOT part of the taste space — only used to
     // put highly rated films first while the recommender is still learning your taste.
     const pres = presP(Math.log1p((m.a || 0) + 0.5 * (m.n || 0)));
@@ -94,7 +96,7 @@ export async function loadCatalog(url = 'data/movies.json') {
 
   return {
     movies, byId, series,
-    byViews: [...movies].sort((a, b) => (b.v || 0) - (a.v || 0)), genres, regions, X, D, OFF, dimNames,
+    byViews: [...movies].sort((a, b) => b.viewsP - a.viewsP), genres, regions, X, D, OFF, dimNames,
     built: raw.built,
     vec: (i) => X.subarray(i * D, i * D + D),
     yearAt: (p) => yearP.inverse(p),

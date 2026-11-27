@@ -90,8 +90,10 @@ free to redistribute), including
 - a combined **critic score** (Rotten Tomatoes, Metacritic, IMDb, …), used to put acclaimed films first while the app
   is still learning your taste,
 - **film series** (Wikidata “part of the series”, without lists and studio catalogues like “BBC's 100 Greatest…”),
-- a **watch count**: nobody publishes open viewing numbers, so the proxy is English Wikipedia page views over the last
-  60 days. (Lifetime page views exist, but that API is throttled to a few dozen requests a minute.)
+- a **watch count**: nobody publishes open viewing numbers, so the proxy blends English Wikipedia page views over the
+  last 60 days (recent interest) with the number of Wikipedia language editions (long-term reach). Page views alone
+  follow the season (Halloween pushes horror up) and miss evergreen classics. (Lifetime page views exist, but that
+  API is throttled to a few dozen requests a minute.)
 
 Posters and plot summaries load live from Wikipedia (no key needed). Wikipedia takes ~1 s per request, so the app
 batches 20 films per request and, while you're reading a card, quietly fetches posters for the films most likely
