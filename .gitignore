@@ -1,0 +1,4 @@
+__pycache__/
+.claude/settings.local.json
+name.basics.tsv/
+tools/.cache/
