@@ -7,7 +7,7 @@ Each film gets the raw facts the recommender turns into its feature space:
   year, runtime, coarse genres, origin region, fame (sitelink count),
   prestige (awards won / nominated), directors, and ids for linking out.
 """
-import json, sys, time, re, urllib.request, urllib.parse
+import csv, io, json, sys, time, re, urllib.request, urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
@@ -44,10 +44,12 @@ def _sparql(query, tries):
     for attempt in range(tries):
         try:
             req = urllib.request.Request(ENDPOINT, data=data, headers={
-                "User-Agent": UA, "Accept": "application/sparql-results+json",
+                "User-Agent": UA, "Accept": "text/csv",  # CSV: ~3x smaller than JSON, avoids truncated responses
                 "Content-Type": "application/x-www-form-urlencoded"})
-            with urllib.request.urlopen(req, timeout=180) as r:
-                return json.loads(r.read().decode("utf-8"), strict=False)["results"]["bindings"]
+            with urllib.request.urlopen(req, timeout=300) as r:
+                rows = list(csv.DictReader(io.StringIO(r.read().decode("utf-8"))))
+            # same shape as the JSON bindings: {var: {"value": ...}}, unbound vars left out
+            return [{k: {"value": val} for k, val in row.items() if val != ""} for row in rows]
         except Exception as e:  # timeouts / 429
             print(f"  retry {attempt + 1}: {e}")
             time.sleep(5 * (attempt + 1))
@@ -147,6 +149,15 @@ for n in ["Mexico", "Brazil", "Argentina", "Chile", "Colombia", "Cuba", "Peru", 
     REGION_OF[n] = "latam"
 
 
+def per_film(films, template, batch=1000):
+    """Runs `template` (with a {vals} slot for film ids) in batches: big result sets get cut off
+    by the query service, and CSV can't tell a cut-off response from a complete one."""
+    ids, out = sorted(films), []
+    for i in range(0, len(ids), batch):
+        out += sparql(template.format(vals=" ".join(f"wd:{q}" for q in ids[i:i + batch])))
+    return out
+
+
 def labels(qids, batch=300):
     """QID -> English label (falls back to the language-neutral 'mul' label)."""
     qids, out = sorted(qids), {}
@@ -185,7 +196,7 @@ def main():
         art = urllib.parse.unquote(v(b, "art").rsplit("/wiki/", 1)[-1]).replace("_", " ")
         films[q] = {
             # title fallback = Wikipedia article title without "(1999 film)" etc.
-            "id": q, "t": re.sub(r"\s*\([^)]*film\)$", "", art), "y": int(float(year)),
+            "id": q, "t": re.sub(r"\s*\([^()]*\bfilm\)$", "", art), "y": int(float(year)),
             "r": num(v(b, "runtime")),
             "w": art, "fame": int(v(b, "sl")),
             "imdb": v(b, "imdbId"), "tmdb": v(b, "tmdbId"),
@@ -255,9 +266,9 @@ def main():
     # Averaged per source, then across sources -> one 0..100 "acclaim" score.
     print("review scores ...")
     per = defaultdict(lambda: defaultdict(list))
-    for b in sparql(f"""
+    for b in per_film(films, """
     SELECT ?f ?by ?sc WHERE {{
-      {FILTER}
+      VALUES ?f {{ {vals} }}
       ?f p:P444 ?st. ?st ps:P444 ?sc.
       OPTIONAL {{ ?st pq:P447 ?by }}
     }}"""):
@@ -274,11 +285,11 @@ def main():
 
     print("awards ...")
     for prop, key in (("P166", "aw"), ("P1411", "nom")):
-        for b in sparql(f"""
-        SELECT ?f (COUNT(DISTINCT ?a) AS ?n) WHERE {{
-          {FILTER}
+        for b in per_film(films, f"""
+        SELECT ?f (COUNT(DISTINCT ?a) AS ?n) WHERE {{{{
+          VALUES ?f {{{{ {{vals}} }}}}
           ?f wdt:{prop} ?a.
-        }} GROUP BY ?f"""):
+        }}}} GROUP BY ?f"""):
             q = qid(v(b, "f"))
             if q in films:
                 films[q][key] = int(v(b, "n"))
@@ -298,7 +309,7 @@ def main():
         g = sorted(f["g"])
         if not g:
             g = ["drama"]
-        f["t"] = re.sub(r"\s*\([^)]*film\)$", "", f["t"])
+        f["t"] = re.sub(r"\s*\([^()]*\bfilm\)$", "", f["t"])
         rec = {"id": f["id"], "t": f["t"], "y": f["y"],
                "g": [GENRES.index(x) for x in g], "o": REGIONS.index(region),
                "f": f["fame"]}
