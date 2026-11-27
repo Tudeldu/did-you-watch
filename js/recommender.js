@@ -71,11 +71,6 @@ export function buildProfile(cat, state) {
     if (s > 0.2) pos.push({ idx: m.idx, w: s, rated: true });
     else if (s < -0.2) neg.push({ idx: m.idx, w: -s, rated: true });
   }
-  // calibration picks ("films you really loved") count as strong likes until placed on the ladder
-  for (const id of Object.keys(state.favorites || {})) {
-    const m = cat.byId.get(id); if (!m || scores.has(id)) continue;
-    pos.push({ idx: m.idx, w: 0.9, rated: true });
-  }
   // weak signals: "I'll watch it" is a mild like, "not for me" a mild dislike
   for (const { id, w } of signals(state)) {
     const m = cat.byId.get(id); if (!m || scores.has(id)) continue;
@@ -85,14 +80,13 @@ export function buildProfile(cat, state) {
   const k = rated < 3 ? 1 : Math.min(7, Math.round(Math.sqrt(rated / 1.5)));
   const clusters = pos.length ? kmeansWeighted(pos, Math.min(k, pos.length), cat, rng(7 + pos.length)) : [];
   clusters.sort((a, b) => b.mass - a.mass);
-  const nFav = Object.keys(state.favorites || {}).filter((id) => !scores.has(id)).length;
-  return { scores, pos, neg, clusters, nRated: scores.size + nFav };
+  return { scores, pos, neg, clusters, nRated: scores.size };
 }
 
 // ------------------------------------------------------------ recommending
 export function recommend(cat, state, profile, opts = {}) {
   const rand = opts.rand || Math.random;
-  const exclude = excludedIds(state);
+  const exclude = excludedIds(cat, state);
   const n = profile.nRated;
   // Of what's left after random picks: explore (map new ground) vs exploit (your clusters)
   const pExplore = profile.clusters.length === 0 ? 1 : Math.max(0.15, 0.8 - n * 0.04);
@@ -118,7 +112,7 @@ export function randomShare(nWatched) {
 
 /** Highly rated, reasonably well-known films: the pool for random picks. */
 export function acclaimedPool(cat, exclude) {
-  return cat.movies.filter((m) => m.acclaim >= 0.8 && m.fameP >= 0.35 && !exclude.has(m.id));
+  return cat.movies.filter((m) => m.acclaim >= 0.75 && m.viewsP >= 0.6 && !exclude.has(m.id));
 }
 
 function randomAcclaimed(cat, exclude, rand, ready) {
@@ -131,14 +125,23 @@ function randomAcclaimed(cat, exclude, rand, ready) {
   return { movie, mode: 'random', reason: 'A random, highly rated pick.', alternates: [] };
 }
 
-export function excludedIds(state) {
+export function excludedIds(cat, state) {
   const ex = new Set();
   state.ranking.forEach((id) => ex.add(id));
   Object.keys(state.seen).forEach((id) => ex.add(id));
   state.watch.forEach((w) => ex.add(w.id));
   Object.keys(state.skipped).forEach((id) => ex.add(id)); // "not interested" is permanent
-  Object.keys(state.favorites || {}).forEach((id) => ex.add(id));
   state.history.slice(-40).forEach((h) => ex.add(h.id));
+  // series: only the next part you haven't seen is eligible (never Part II before Part I);
+  // "not interested" in one part drops the rest of the series
+  const done = (id) => state.ranking.includes(id) || state.seen[id];
+  for (const sr of cat.series || []) {
+    let open = false;
+    for (const m of sr.films) {
+      if (open || state.skipped[m.id]) { ex.add(m.id); open = true; continue; }
+      if (!done(m.id)) open = true; // this is the next part; everything after it waits
+    }
+  }
   return ex;
 }
 
@@ -146,19 +149,17 @@ function explore(cat, state, profile, exclude, rand, ready) {
   // touched = everything you've reacted to; we want well-known films far from all of it
   const touched = [...profile.pos, ...profile.neg].map((p) => cat.vec(p.idx));
   state.history.slice(-25).forEach((h) => { const m = cat.byId.get(h.id); if (m) touched.push(cat.vec(m.idx)); });
-  const poolSize = Math.min(2500, 600 + profile.nRated * 40); // movies are sorted by fame
-  // "familiarity": how likely you have already seen it. Sitelinks over-reward old world classics,
-  // so newer films get a lift while the profile is still thin.
-  const recency = Math.max(0, 0.6 - profile.nRated * 0.02);
+  const poolSize = Math.min(2500, 600 + profile.nRated * 40);
   const learn = learning(profile);
   const cands = [];
-  for (let i = 0; i < cat.movies.length && cands.length < poolSize; i++) {
-    const m = cat.movies[i];
+  // most-watched first: the films you have most likely seen
+  for (let k = 0; k < cat.byViews.length && cands.length < poolSize; k++) {
+    const m = cat.byViews[k];
     if (exclude.has(m.id)) continue;
-    const v = cat.vec(i);
+    const v = cat.vec(m.idx);
     let dmin = touched.length ? Infinity : 1;
     for (const t of touched) { const d = dist2(v, t); if (d < dmin) dmin = d; }
-    const familiar = (0.6 + 0.4 * m.fameP) * (1 - recency + recency * m.yearP);
+    const familiar = 0.4 + 0.6 * m.viewsP; // watch count: how likely you've already seen it
     // while learning, highly rated films come first
     const acclaim = 1 - 0.85 * learn + 0.85 * learn * Math.pow(m.acclaim, 1.5);
     cands.push({ m, s: Math.sqrt(dmin) * familiar * acclaim + 0.15 * rand() });
@@ -227,6 +228,7 @@ function exploit(cat, profile, exclude, rand, forced, ready) {
 
 // ------------------------------------------------------------ describing clusters
 export function describeCluster(cat, cluster, long = false) {
+  if (cat.describe) return cat.describe(cluster.centroid, long); // anime has its own axes
   const c = cluster.centroid, { OFF, genres, regions } = cat;
   const gv = genres.map((g, i) => ({ i, v: c[OFF.genre + i] })).sort((a, b) => b.v - a.v);
   const gl = gv.filter((g, j) => j < (long ? 3 : 2) && g.v > gv[0].v * 0.45).map((g) => cat.dimNames[g.i]);

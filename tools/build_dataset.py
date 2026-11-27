@@ -7,7 +7,7 @@ Each film gets the raw facts the recommender turns into its feature space:
   year, runtime, coarse genres, origin region, fame (sitelink count),
   prestige (awards won / nominated), directors, and ids for linking out.
 """
-import csv, io, json, sys, time, re, urllib.request, urllib.parse
+import csv, io, json, sys, time, re, urllib.request, urllib.parse, urllib.error
 from collections import defaultdict
 from pathlib import Path
 
@@ -209,6 +209,67 @@ def origin_region(f):
     return by_country
 
 
+# ---------------------------------------------------------------- watch counts
+# Nobody publishes open "times watched" numbers. The proxy: English Wikipedia page views over the
+# last 60 days (public data). The per-article pageviews API would give lifetime totals, but it is
+# throttled to a few dozen requests a minute; the Action API returns 50 titles per request.
+PV_CACHE = Path(__file__).resolve().parent / ".cache" / "pageviews60.json"
+
+
+def pageviews(titles, batch=50):
+    """title -> page views in the last 60 days (cached; delete the cache file to refresh)."""
+    PV_CACHE.parent.mkdir(exist_ok=True)
+    cache = json.loads(PV_CACHE.read_text(encoding="utf-8")) if PV_CACHE.exists() else {}
+    todo = sorted({t for t in titles if t not in cache})
+    for i in range(0, len(todo), batch):
+        chunk = todo[i:i + batch]
+        params = {"action": "query", "format": "json", "formatversion": "2", "redirects": "1",
+                  "prop": "pageviews", "pvipdays": "60", "titles": "|".join(chunk)}
+        found = {}
+        while True:  # follow continuation until every title has its numbers
+            for attempt in range(5):
+                try:
+                    req = urllib.request.Request("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(params),
+                                                 headers={"User-Agent": UA})
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        j = json.load(r)
+                    break
+                except Exception as e:
+                    wait = int(getattr(e, "headers", {}).get("retry-after") or 0) if hasattr(e, "headers") and e.headers else 0
+                    wait = max(wait, 15 * (attempt + 1))
+                    print(f"  retry {attempt + 1} in {wait}s: {e}")
+                    time.sleep(wait)
+            else:
+                raise RuntimeError("pageviews failed")
+            q = j.get("query", {})
+            back = {}
+            for lst in (q.get("normalized", []), q.get("redirects", [])):
+                for x in lst:
+                    back[x["to"]] = back.get(x["from"], x["from"])
+            for pg in q.get("pages", []):
+                if "pageviews" in pg:
+                    found[back.get(pg["title"], pg["title"])] = sum(v or 0 for v in pg["pageviews"].values())
+            if "continue" not in j:
+                break
+            params.update(j["continue"])
+        for t in chunk:
+            cache[t] = found.get(t, 0)
+        if (i // batch) % 20 == 19:
+            print(f"  {i + batch}/{len(todo)}")
+            PV_CACHE.write_text(json.dumps(cache), encoding="utf-8")
+        time.sleep(0.5)
+    PV_CACHE.write_text(json.dumps(cache), encoding="utf-8")
+    return cache
+
+
+# ---------------------------------------------------------------- series
+# Wikidata's "part of the series" (P179) also holds lists and studio catalogues
+# ("BBC's 100 Greatest Films…", "Walt Disney Animation Studios feature film", "Marvel Cinematic Universe").
+NOT_A_SERIES = re.compile(r"\blist\b|films?$|feature|greatest|universe|filmography|productions|studio|"
+                          r"\bbest\b|award|collection|catalog|\bclassics\b", re.I)
+MAX_SERIES = 12
+
+
 def main():
     print(f"min sitelinks: {MIN_SITELINKS}")
 
@@ -343,6 +404,23 @@ def main():
             if q in films:
                 films[q][key] = int(v(b, "n"))
 
+    print("series ...")
+    film_series = per_film(films, """
+    SELECT ?f ?s WHERE {{
+      VALUES ?f {{ {vals} }}
+      ?f wdt:P179 ?s.
+    }}""")
+    slabel = labels({qid(v(b, "s")) for b in film_series})
+    for b in film_series:
+        q = qid(v(b, "f"))
+        if q in films:
+            films[q].setdefault("series", set()).add(qid(v(b, "s")))
+
+    print("watch counts (Wikipedia page views) ...")
+    views = pageviews([f["w"] for f in films.values()])
+    for f in films.values():
+        f["views"] = views.get(f["w"])
+
     # ---------------------------------------------------------- assemble
     out = []
     for f in films.values():
@@ -372,12 +450,40 @@ def main():
             rec["i"] = f["imdb"]
         if f["tmdb"]:
             rec["m"] = f["tmdb"]
+        if f.get("views") is not None:
+            rec["v"] = f["views"]
+        rec["_series"] = f.get("series", set())
         out.append(rec)
     out.sort(key=lambda r: -r["f"])
 
+    # series: real (not a list/catalogue), 2..12 films in the catalogue; a film in several -> the smallest
+    members = defaultdict(list)
+    for r in out:
+        for sid in r["_series"]:
+            members[sid].append(r)
+    valid = {sid: ms for sid, ms in members.items()
+             if 2 <= len(ms) <= MAX_SERIES and slabel.get(sid) and not NOT_A_SERIES.search(slabel[sid])}
+    series = []
+    for r in out:
+        own = [sid for sid in r.pop("_series") if sid in valid]
+        r["_s"] = min(own, key=lambda sid: (len(valid[sid]), sid)) if own else None
+    for sid, ms in valid.items():
+        ms = sorted((r for r in ms if r["_s"] == sid), key=lambda r: (r["y"], r["t"]))
+        if len(ms) >= 2:
+            label = re.sub(r"\s+(film )?(series|franchise)$", "", slabel[sid], flags=re.I)
+            series.append({"id": sid, "t": label, "films": [r["id"] for r in ms]})
+    series.sort(key=lambda x: x["t"])
+    index = {m: i for i, sr in enumerate(series) for m in sr["films"]}
+    for r in out:
+        r.pop("_s")
+        if r["id"] in index:
+            r["q"] = index[r["id"]]
+    print(f"  {len(series)} series covering {len(index)} films")
+
     OUT.parent.mkdir(parents=True, exist_ok=True)
     payload = {"source": "Wikidata (CC0) — https://www.wikidata.org",
-               "built": time.strftime("%Y-%m-%d"), "genres": GENRES, "regions": REGIONS, "movies": out}
+               "built": time.strftime("%Y-%m-%d"), "genres": GENRES, "regions": REGIONS,
+               "series": series, "movies": out}
     OUT.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"wrote {len(out)} films -> {OUT} ({OUT.stat().st_size // 1024} KB)")
 

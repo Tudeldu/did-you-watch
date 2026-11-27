@@ -1,13 +1,15 @@
-import { loadCatalog } from './data.js';
+import { currentMedia, switchMedia, MEDIA } from './media.js';
+import { readMalExport, applyMalImport } from './malimport.js';
 import * as store from './store.js';
-import { MID_TOP, MID_BOT } from './store.js';
+import { TIERS, tiers, tierEndGap, ratedCount } from './store.js';
 import { buildProfile, recommend, describeCluster, pca2, rng, acclaimedPool, excludedIds, escapeHtml as esc } from './recommender.js';
-import { getSummary, cachedSummary, hasSummary, prefetch, preloadImages, wikiTitle } from './wiki.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const HOUR = 3600 * 1000;
 
+const media = currentMedia(); // movies or anime: catalog, posters, wording, links
+store.useKey(media.storeKey);
 let cat, state, profile;
 let current = null;      // { movie, mode, reason, cluster? }
 let stage = 'ask';       // 'ask' | 'try'
@@ -15,10 +17,14 @@ let undoSnapshot = null;
 
 // ================================================================= boot
 (async function init() {
+  document.body.dataset.media = media.key;
+  $('#media-switch').innerHTML = Object.values(MEDIA).map((x) =>
+    `<button data-media="${x.key}" aria-pressed="${x.key === media.key}" class="${x.key === media.key ? 'on' : ''}">${x.label}</button>`).join('');
+  $$('#media-switch button').forEach((b) => { b.onclick = () => { if (b.dataset.media !== media.key) switchMedia(b.dataset.media); }; });
   try {
-    cat = await loadCatalog();
+    cat = await media.load();
   } catch (e) {
-    $('#view-watch').innerHTML = `<div class="empty"><h2>Couldn’t load the movie catalog</h2>
+    $('#view-watch').innerHTML = `<div class="empty"><h2>Couldn’t load the ${media.label.toLowerCase()} catalog</h2>
       <p>${esc(e.message)}</p><p class="muted">If you opened <code>index.html</code> directly from disk, serve the folder instead
       (e.g. <code>python -m http.server</code>) — browsers block <code>fetch</code> on <code>file://</code>.</p></div>`;
     return;
@@ -34,7 +40,7 @@ let undoSnapshot = null;
 
 function refreshProfile() {
   profile = buildProfile(cat, state);
-  const rated = state.ranking.length - 2 + Object.keys(state.favorites).length;
+  const rated = ratedCount(state.ranking);
   $('#count-rated').textContent = rated || '';
   $('#count-next').textContent = state.watch.length || '';
 }
@@ -70,48 +76,37 @@ function onKey(e) {
 function hue(str) { let h = 0; for (const c of str) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
 
 function posterHtml(m, cls = '') {
-  const s = cachedSummary(m);
-  const img = s?.img ? `<img src="${esc(s.img)}" alt="" ${cls === 'big' ? 'fetchpriority="high"' : 'loading="lazy"'}>` : '';
+  const src = media.posterUrl(m, cls === 'big');
+  const img = src ? `<img src="${esc(src)}" alt="" ${cls === 'big' ? 'fetchpriority="high"' : 'loading="lazy"'}>` : '';
   return `<div class="poster ${cls} ${img ? 'has-img' : ''}" data-poster="${m.id}" style="--h:${hue(m.t)}">
     ${img}<span class="poster-fallback">${esc(m.t)}</span></div>`;
 }
 
-/** Fill in posters (and optional plot) once Wikipedia answers. */
+/** Fill in posters (movies: from Wikipedia) and plots once they arrive. */
 function hydrate(root = document) {
-  const els = $$('[data-poster]', root).filter((el) => !el.classList.contains('has-img') && !el.dataset.loading);
+  const els = media.needsPosterFetch
+    ? $$('[data-poster]', root).filter((el) => !el.classList.contains('has-img') && !el.dataset.loading) : [];
   const plots = $$('[data-plot]', root);
-  // one Wikipedia request per 20 films instead of one per film
-  prefetch([...els.map((el) => el.dataset.poster), ...plots.map((el) => el.dataset.plot)].map((id) => cat.byId.get(id)));
+  // batched: one request covers 20 (movies) or 50 (anime) titles
+  media.warm([...els.map((el) => el.dataset.poster), ...plots.map((el) => el.dataset.plot)].map((id) => cat.byId.get(id)).filter(Boolean));
   els.forEach((el) => {
     const m = cat.byId.get(el.dataset.poster); if (!m) return;
     el.dataset.loading = '1';
-    getSummary(m).then((s) => {
+    media.summary(m).then((s) => {
       if (!s?.img) return;
       const img = new Image(); img.alt = ''; img.src = s.img;
       img.onload = () => { el.prepend(img); el.classList.add('has-img'); };
     });
   });
-  $$('[data-plot]', root).forEach((el) => {
+  plots.forEach((el) => {
     const m = cat.byId.get(el.dataset.plot);
-    getSummary(m).then((s) => { if (s?.text) { el.textContent = s.text; el.classList.remove('loading'); } else el.remove(); });
+    media.summary(m).then((s) => { if (s?.text) { el.textContent = s.text; el.classList.remove('loading'); } else el.remove(); });
   });
 }
 
-function meta(m) {
-  const bits = [m.y];
-  if (m.d?.length) bits.push(m.d.slice(0, 2).join(' & '));
-  if (m.r) bits.push(`${Math.floor(m.r / 60)}h ${String(m.r % 60).padStart(2, '0')}m`);
-  return bits.map(esc).join(' <span class="dot">·</span> ');
-}
+const meta = (m) => media.meta(m).map(esc).join(' <span class="dot">·</span> ');
 
-function links(m) {
-  const wiki = `https://en.wikipedia.org/wiki/${encodeURIComponent(wikiTitle(m).replace(/ /g, '_'))}`;
-  const out = [];
-  if (m.m) out.push(`<a href="https://www.themoviedb.org/movie/${m.m}/watch" target="_blank" rel="noopener">Where to watch ↗</a>`);
-  if (m.i) out.push(`<a href="https://www.imdb.com/title/${m.i}/" target="_blank" rel="noopener">IMDb ↗</a>`);
-  out.push(`<a href="${wiki}" target="_blank" rel="noopener">Wikipedia ↗</a>`);
-  return out.join('');
-}
+const links = (m) => media.links(m);
 
 // ================================================================= watch view
 function nextProposal(opts = {}) {
@@ -120,20 +115,20 @@ function nextProposal(opts = {}) {
   if (due && cat.byId.has(due.id)) {
     current = { movie: cat.byId.get(due.id), mode: 'reminder', reason: 'It’s on your <b>Up next</b> list — did you get to it?' };
   } else {
-    current = recommend(cat, state, profile, { ...opts, isReady: hasSummary });
+    current = recommend(cat, state, profile, { ...opts, isReady: media.isReady });
   }
   stage = 'ask';
 }
 
-/** While idle, fetch posters for the films most likely to come next (both modes, every cluster). */
+/** While idle, fetch posters / plots for what most likely comes next (both modes, every cluster). */
 let warmToken = 0;
 function warmUpcoming() {
   const token = ++warmToken; // a newer card cancels the previous warm-up
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 30));
-  const warm = (list) => prefetch(list).then(() => preloadImages(list));
+  const warm = media.warm;
   if (current?.alternates) warm(current.alternates.slice(0, 8));
   // a random handful of the acclaimed pool, so random picks have their poster ready as well
-  const pool = acclaimedPool(cat, excludedIds(state));
+  const pool = acclaimedPool(cat, excludedIds(cat, state));
   warm(Array.from({ length: Math.min(6, pool.length) }, () => pool[Math.floor(Math.random() * pool.length)]));
   // one recommendation pass per idle slot, so a tap is never stuck behind this work
   const tasks = [{ mode: 'explore' }, ...profile.clusters.map((c) => ({ cluster: c }))];
@@ -147,65 +142,85 @@ function warmUpcoming() {
 }
 
 // ================================================================= calibration
+const CALIB_SIZE = 56; // 7 × 8 on wide screens, 4 × 14 on tablets, 2 × 28 on phones
+
 /**
- * The 3 highest-rated films of every genre, deduplicated, shuffled. Limited to the most widely known
- * films since 1970: critic scores alone surface 1920s silent classics few people have seen.
+ * Calibration "units": a film, or a whole series as one tile (Godfather 1–3 = one choice).
+ * Watch count of a series = the average of its films.
  */
-function calibrationSet() {
-  const taken = new Set([...state.ranking, ...Object.keys(state.favorites)]);
-  const out = [];
-  cat.genres.forEach((g, gi) => {
-    cat.movies
-      .filter((m) => m.g.includes(gi) && m.s != null && m.fameP >= 0.85 && m.y >= 1970 && !taken.has(m.id))
-      .sort((a, b) => b.s - a.s || b.f - a.f)
-      .slice(0, 3)
-      .forEach((m) => { taken.add(m.id); out.push(m); });
+function calibrationUnits() {
+  const rated = new Set(state.ranking);
+  const units = [];
+  cat.series.forEach((sr) => {
+    if (sr.films.every((m) => rated.has(m.id))) return;
+    const views = sr.films.reduce((a, m) => a + (m.v || 0), 0) / sr.films.length;
+    units.push({ key: `s:${sr.id}`, films: sr.films, cover: sr.films[0], title: sr.t,
+      sub: `${sr.films.length} ${media.seriesPart} · ${sr.films[0].y}–${sr.films[sr.films.length - 1].y}`,
+      views, genres: new Set(sr.films.flatMap((m) => m.g)) });
   });
+  cat.movies.forEach((m) => {
+    if (m.series != null || rated.has(m.id) || media.calibExclude(m)) return;
+    units.push({ key: m.id, films: [m], cover: m, title: m.t, sub: String(m.y), views: m.v || 0, genres: new Set(m.g) });
+  });
+  return units.sort((a, b) => b.views - a.views);
+}
+
+/** The 3 most-watched units of every genre (no repeats), trimmed or topped up to exactly 56, shuffled. */
+function calibrationSet() {
+  const units = calibrationUnits(); // most watched first
+  const taken = new Set(), out = [];
+  cat.genres.forEach((g, gi) => {
+    units.filter((u) => u.genres.has(gi) && !taken.has(u.key)).slice(0, 3)
+      .forEach((u) => { taken.add(u.key); out.push(u); });
+  });
+  out.sort((a, b) => b.views - a.views).splice(CALIB_SIZE);              // too many: drop the least watched
+  for (const u of units) { if (out.length >= CALIB_SIZE) break; if (!taken.has(u.key)) { taken.add(u.key); out.push(u); } }
   for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
   return out;
 }
 
-let calib = null; // { films, picked: Set }
+let calib = null; // { units, picked: Set<key> }
 function renderCalibration(v) {
-  if (!calib) calib = { films: calibrationSet(), picked: new Set() };
-  const n = calib.picked.size;
+  if (!calib) calib = { units: calibrationSet(), picked: new Set() };
+  const label = (k) => (k ? `I loved ${k === 1 ? 'this one' : `these ${k}`}` : `Tap the ${media.many} you loved`);
   v.innerHTML = `
     <section class="calib">
       <div class="calib-head">
         <p class="eyebrow">Let’s calibrate</p>
         <h1>Which of these did you <em>really</em> love?</h1>
-        <p class="muted">Pick only the films you truly loved — the ones you’d happily watch again. Leave out anything you
-          just liked, didn’t like or haven’t seen: films you don’t pick have no effect at all. Pick as many as you want.</p>
+        <p class="muted">Pick only the ${media.many} you truly loved — the ones you’d happily watch again. Leave out anything you
+          just liked, didn’t like or haven’t seen: ${media.many} you don’t pick have no effect at all. Pick as many as you want.</p>
+        ${media.key === 'anime' ? `<p class="calib-import">Have a MyAnimeList account? ${malButton('Import your list instead')}</p>` : ''}
       </div>
-      <ul class="calib-grid">${calib.films.map((m) => `
-        <li><button class="calib-tile ${calib.picked.has(m.id) ? 'on' : ''}" data-id="${m.id}" aria-pressed="${calib.picked.has(m.id)}">
-          ${posterHtml(m, 'grid')}<span class="calib-check" aria-hidden="true">♥</span>
-          <span class="calib-title">${esc(m.t)}</span><span class="calib-year">${m.y}</span>
+      <ul class="calib-grid">${calib.units.map((u) => `
+        <li><button class="calib-tile ${calib.picked.has(u.key) ? 'on' : ''}" data-key="${esc(u.key)}" aria-pressed="${calib.picked.has(u.key)}">
+          ${posterHtml(u.cover, 'grid')}<span class="calib-check" aria-hidden="true">♥</span>
+          ${u.films.length > 1 ? `<span class="calib-stack" aria-hidden="true">${u.films.length} ${media.seriesPart}</span>` : ''}
+          <span class="calib-title">${esc(u.title)}</span><span class="calib-year">${esc(u.sub)}</span>
         </button></li>`).join('')}
       </ul>
       <div class="calib-bar">
-        <button class="btn yes" id="calib-done" ${n ? '' : 'disabled'}>${n ? `I loved ${n === 1 ? 'this one' : `these ${n}`}` : 'Tap the films you loved'}</button>
+        <button class="btn yes" id="calib-done" ${calib.picked.size ? '' : 'disabled'}>${label(calib.picked.size)}</button>
         <button class="btn ghost" id="calib-skip">Nothing here I love — skip</button>
       </div>
     </section>`;
   $$('.calib-tile', v).forEach((b) => {
     b.onclick = () => {
-      const id = b.dataset.id;
-      calib.picked.has(id) ? calib.picked.delete(id) : calib.picked.add(id);
-      b.classList.toggle('on'); b.setAttribute('aria-pressed', calib.picked.has(id));
-      const k = calib.picked.size, done = $('#calib-done');
-      done.disabled = !k; done.textContent = k ? `I loved ${k === 1 ? 'this one' : `these ${k}`}` : 'Tap the films you loved';
+      const k = b.dataset.key;
+      calib.picked.has(k) ? calib.picked.delete(k) : calib.picked.add(k);
+      b.classList.toggle('on'); b.setAttribute('aria-pressed', calib.picked.has(k));
+      const done = $('#calib-done'); done.disabled = !calib.picked.size; done.textContent = label(calib.picked.size);
     };
   });
-  $('#calib-done').onclick = () => finishCalibration([...calib.picked]);
+  $('#calib-done').onclick = () => finishCalibration(calib.units.filter((u) => calib.picked.has(u.key)).flatMap((u) => u.films.map((m) => m.id)));
   $('#calib-skip').onclick = () => finishCalibration([]);
+  bindMalImport(v);
   hydrate(v);
 }
 
 function finishCalibration(ids) {
-  const now = Date.now();
-  ids.forEach((id) => { state.favorites[id] = now; });
-  state.calibrated = now;
+  store.addToTier(state, ids, 'loved'); // calibration picks go straight into "Loved it" (a series: all its films)
+  state.calibrated = Date.now();
   calib = null;
   commit();
   nextProposal(); renderWatch(); window.scrollTo(0, 0);
@@ -215,7 +230,7 @@ function renderWatch() {
   const v = $('#view-watch');
   if (!state.calibrated) { renderCalibration(v); return; }
   if (!current) {
-    v.innerHTML = `<div class="empty"><h2>You’ve been through the whole catalog.</h2><p class="muted">Impressive. Clear your “not interested” films in settings to see them again.</p></div>`;
+    v.innerHTML = `<div class="empty"><h2>You’ve been through the whole catalog.</h2><p class="muted">Impressive. Clear your “not interested” ${media.many} in settings to see them again.</p></div>`;
     return;
   }
   const m = current.movie;
@@ -226,7 +241,7 @@ function renderWatch() {
         <div class="card-body">
           <p class="eyebrow">Did you watch</p>
           <h1 class="title">${esc(m.t)}<span class="q">?</span></h1>
-          <p class="meta">${metaShort(m)}</p>
+          <p class="meta">${metaShort(m)}</p>${seriesTag(m)}
           <div class="actions">
             <button class="btn yes" id="btn-a">Yes</button>
             <button class="btn no" id="btn-b">${current.mode === 'reminder' ? 'Not yet' : 'No'}</button>
@@ -236,20 +251,16 @@ function renderWatch() {
       </article>`;
   } else {
     // deciding whether to watch it: give enough to judge
-    const facts = [];
-    if (m.d?.length) facts.push(`<div><dt>Director</dt><dd>${esc(m.d.slice(0, 2).join(' & '))}</dd></div>`);
-    facts.push(`<div><dt>Genre</dt><dd>${esc(cat.genreLabel(m).slice(0, 4).join(', '))}</dd></div>`);
-    if (m.s != null) facts.push(`<div><dt>Critics</dt><dd><span class="score" style="--p:${m.s}">${m.s}</span><span class="muted">/100</span></dd></div>`);
-    facts.push(`<div><dt>Origin</dt><dd>${esc(cat.originLabel(m))}</dd></div>`);
+    const facts = media.facts(cat, m).map(([dt, dd]) => `<div><dt>${dt}</dt><dd>${dd}</dd></div>`);
     v.innerHTML = `
       <article class="card try">
         <div class="card-poster">${posterHtml(m, 'big')}</div>
         <div class="card-body">
           <p class="eyebrow">Watch it tonight?</p>
           <h1 class="title">${esc(m.t)}</h1>
-          <p class="meta">${metaShort(m)}</p>
+          <p class="meta">${metaShort(m)}</p>${seriesTag(m)}
           <dl class="facts">${facts.join('')}</dl>
-          <p class="plot loading" data-plot="${m.id}">${esc(cachedSummary(m)?.text || 'Loading the plot…')}</p>
+          <p class="plot loading" data-plot="${m.id}">${esc(media.cachedText(m) || 'Loading the plot…')}</p>
           <div class="links">${links(m)}</div>
           <div class="actions">
             <button class="btn yes" id="btn-a">I’ll watch it</button>
@@ -267,11 +278,13 @@ function renderWatch() {
   warmUpcoming();
 }
 
-function metaShort(m) {
-  const bits = [m.y];
-  if (m.r) bits.push(`${Math.floor(m.r / 60)}h ${String(m.r % 60).padStart(2, '0')}m`);
-  return bits.join(' <span class="dot">·</span> ');
+function seriesTag(m) {
+  if (m.series == null) return '';
+  const sr = cat.series[m.series];
+  return `<p class="series-tag">Part ${m.part} of ${sr.films.length} · ${esc(sr.t)}</p>`;
 }
+
+const metaShort = meta;
 
 function answerYes() {
   const m = current.movie;
@@ -315,19 +328,30 @@ function notInterested() {
   nextProposal(); renderWatch();
 }
 
-// ================================================================= rating ladder
+// ================================================================= tier list
+/**
+ * Tier list markup for `r` (a ranking). Each tier row is a tap target ("add at the end of this tier");
+ * each film is one too ("put it just before this film"). Gap indices refer to `r`.
+ */
+function tierListHtml(r, { size = 'tl', captions = false, emptyHint = true } = {}) {
+  const t = tiers(r);
+  const idx = new Map(r.map((id, i) => [id, i]));
+  return `<div class="tierlist">${TIERS.map(({ key, label }) => {
+    const end = tierEndGap(r, key);
+    const films = t[key].map((id) => {
+      const m = cat.byId.get(id); if (!m) return '';
+      return `<button class="tl-film" data-i="${idx.get(id)}" data-id="${id}" title="${esc(m.t)} (${m.y})">${posterHtml(m, size)}${captions ? `<span class="tl-cap">${esc(m.t)}</span>` : ''}</button>`;
+    }).join('');
+    return `<div class="tier tier-${key}" data-gap="${end}">
+      <div class="tier-label" data-gap="${end}"><span>${label}</span><small>${t[key].length || ''}</small></div>
+      <div class="tier-films" data-gap="${end}">${films}${emptyHint ? '<span class="tl-add" aria-hidden="true">+</span>' : ''}</div>
+    </div>`;
+  }).join('')}</div>`;
+}
+
 function openLadder(movie, onPlace) {
-  // the ranking as it would be without this movie (for re-ranking)
+  // the ranking as it would be without this movie (re-ranking moves it)
   const r = state.ranking.filter((id) => id !== movie.id);
-  const top = r.indexOf(MID_TOP), bot = r.indexOf(MID_BOT);
-  const row = (id, i) => {
-    const m = cat.byId.get(id);
-    return `<li class="row" data-i="${i}">${posterHtml(m, 'tiny')}<span class="row-title">${esc(m.t)}</span><span class="row-year">${m.y}</span></li>`;
-  };
-  const slot = (gap, label) => `<li class="slot" data-gap="${gap}"><span>${label}</span></li>`;
-  const liked = r.slice(0, top).map((id, j) => row(id, j)).join('') || slot(0, 'I liked it');
-  const mids = r.slice(top + 1, bot).map((id, j) => row(id, top + 1 + j)).join('') || slot(top + 1, 'It was mid');
-  const disliked = r.slice(bot + 1).map((id, j) => row(id, bot + 1 + j)).join('') || slot(r.length, 'I didn’t like it');
   const isMove = state.ranking.includes(movie.id);
 
   openSheet(`
@@ -335,53 +359,32 @@ function openLadder(movie, onPlace) {
       ${posterHtml(movie, 'small')}
       <div>
         <h2 id="sheet-title">Did you <em>like</em> ${esc(movie.t)}?</h2>
-        <p class="muted">Not whether it’s good — whether <b>you</b> enjoyed it. Tap where it belongs.</p>
+        <p class="muted">Not whether it’s good — whether <b>you</b> enjoyed it. Tap a tier, or a film to slot it in just before.</p>
       </div>
       <button class="icon-btn" data-close aria-label="Close">✕</button>
     </header>
-    <div class="ladder-scroll">
-      <ol class="ladder">
-        <li class="zone-label up">Loved it</li>
-        ${liked}
-        <li class="band"><ol>
-          <li class="band-label">mid</li>
-          ${mids}
-        </ol></li>
-        ${disliked}
-        <li class="zone-label down">Didn’t like it</li>
-      </ol>
-    </div>
+    <div class="ladder-scroll">${tierListHtml(r)}</div>
     ${isMove ? '<footer class="ladder-foot"><button class="link danger" id="btn-unrate">Remove from my portfolio</button></footer>' : ''}`, 'ladder-sheet');
 
   const panel = $('.sheet-panel');
-  const ladder = $('.ladder', panel);
+  const list = $('.tierlist', panel);
   let marker = null;
-  const gapFor = (e) => {
-    const slotEl = e.target.closest('.slot');
-    if (slotEl) return { gap: +slotEl.dataset.gap, el: slotEl, where: 'in' };
-    const rowEl = e.target.closest('.row');
-    if (!rowEl) return null;
-    const rect = rowEl.getBoundingClientRect();
-    const after = e.clientY > rect.top + rect.height / 2;
-    return { gap: +rowEl.dataset.i + (after ? 1 : 0), el: rowEl, where: after ? 'after' : 'before' };
+  const target = (e) => {
+    const film = e.target.closest('.tl-film');
+    if (film) return { gap: +film.dataset.i, el: film, cls: 'ins-before' };
+    const tier = e.target.closest('.tier');
+    return tier ? { gap: +tier.dataset.gap, el: tier, cls: 'ins-tier' } : null;
   };
-  ladder.addEventListener('pointermove', (e) => {
-    const g = gapFor(e);
-    if (marker) marker.el.classList.remove('ins-before', 'ins-after', 'ins-in');
-    marker = g; if (g) g.el.classList.add(`ins-${g.where}`);
-  });
-  ladder.addEventListener('pointerleave', () => { if (marker) marker.el.classList.remove('ins-before', 'ins-after', 'ins-in'); marker = null; });
-  ladder.addEventListener('click', (e) => {
-    const g = gapFor(e); if (!g) return;
-    g.el.classList.add(`ins-${g.where}`, 'chosen');
+  const clear = () => { if (marker) marker.el.classList.remove(marker.cls); marker = null; };
+  list.addEventListener('pointermove', (e) => { const g = target(e); if (g?.el === marker?.el) return; clear(); marker = g; if (g) g.el.classList.add(g.cls); });
+  list.addEventListener('pointerleave', clear);
+  list.addEventListener('click', (e) => {
+    const g = target(e); if (!g) return;
+    g.el.classList.add(g.cls, 'chosen');
     setTimeout(() => { closeSheet(); onPlace(g.gap); }, 70);
   });
   const un = $('#btn-unrate', panel);
   if (un) un.onclick = () => { snapshot(); store.unrate(state, movie.id); commit(); closeSheet(); toast(`Removed <b>${esc(movie.t)}</b>.`); route(); };
-
-  // start centred on the mid band
-  const band = $('.band', panel), scroller = $('.ladder-scroll', panel);
-  scroller.scrollTop = band.offsetTop - scroller.clientHeight / 2 + band.offsetHeight / 2;
   hydrate(panel);
 }
 
@@ -410,32 +413,25 @@ function toast(html, undo = true) {
 // ================================================================= portfolio
 function renderPortfolio() {
   const v = $('#view-portfolio');
-  const r = state.ranking, top = r.indexOf(MID_TOP), bot = r.indexOf(MID_BOT);
-  const nLiked = top, nMid = bot - top - 1, nDis = r.length - bot - 1;
-  const total = nLiked + nMid + nDis;
-  const favs = Object.keys(state.favorites).map((id) => cat.byId.get(id)).filter(Boolean);
-
-  const row = (id, n) => {
-    const m = cat.byId.get(id); if (!m) return '';
-    return `<li class="prow" data-id="${id}">${n ? `<span class="rank">${n}</span>` : ''}${posterHtml(m, 'tiny')}
-      <span class="row-title">${esc(m.t)}</span><span class="row-year">${m.y}</span><span class="row-genres">${esc(cat.genreLabel(m).slice(0, 2).join(', '))}</span></li>`;
-  };
+  const r = state.ranking, t = tiers(r);
+  const total = ratedCount(r);
 
   v.innerHTML = `
     <div class="page-head">
       <h1>Your portfolio</h1>
-      <p class="muted">${favs.length ? `${favs.length} loved in calibration · ` : ''}${total ? `${total} film${total === 1 ? '' : 's'} rated · <span class="c-like">${nLiked} liked</span> · <span class="c-mid">${nMid} mid</span> · <span class="c-dis">${nDis} not for you</span>` : favs.length ? 'nothing on the ladder yet' : 'Nothing rated yet — answer a few “Did you watch?” questions and your portfolio builds itself.'}</p>
+      <p class="muted">${total ? `${total} ${total === 1 ? media.one : media.many} rated · ${TIERS.map(({ key, label }) => `<span class="c-${key}">${t[key].length} ${label.toLowerCase()}</span>`).join(' · ')}` : 'Nothing rated yet — answer a few “Did you watch?” questions and your portfolio builds itself.'}</p>
+      ${media.key === 'anime' ? `<p class="small">${malButton('Import my MyAnimeList list')}</p>` : ''}
     </div>
 
     <div class="add-box">
-      <input type="search" id="search" placeholder="Add a film you’ve seen…" autocomplete="off">
+      <input type="search" id="search" placeholder="Add a ${media.one} you’ve seen…" autocomplete="off">
       <ul id="search-results" class="search-results"></ul>
     </div>
 
-    ${total + favs.length >= 3 ? `
+    ${total >= 3 ? `
     <section class="panel">
       <h2>Taste map</h2>
-      <p class="muted small">Every film in the catalog sits in a 30-dimensional space (genres, era, runtime, fame, awards, origin). This is a 2-D shadow of it. Rings are your taste clusters.</p>
+      <p class="muted small">Every ${media.one} in the catalog sits in a ${cat.D}-dimensional taste space. This is a 2-D shadow of it. Rings are your taste clusters.</p>
       <div class="map-wrap"><canvas id="map"></canvas><div id="map-tip" class="map-tip" hidden></div></div>
     </section>` : ''}
 
@@ -452,27 +448,14 @@ function renderPortfolio() {
       }).join('')}</div>
     </section>` : ''}
 
-    ${favs.length ? `
-    <section class="panel">
-      <h2>Films you loved</h2>
-      <p class="muted small">From calibration — they already count as strong likes. Tap one to give it its exact spot on the ladder.</p>
-      <ul class="fav-list">${favs.map((m) => `<li class="prow" data-id="${m.id}">${posterHtml(m, 'tiny')}<span class="row-title">${esc(m.t)}</span><span class="row-year">${m.y}</span></li>`).join('')}</ul>
-    </section>` : ''}
-
     ${total ? `
     <section class="panel">
-      <h2>The ladder</h2>
-      <p class="muted small">Tap a film to move it up or down.</p>
-      <ol class="pladder">
-        <li class="zone-label up">Loved it</li>
-        ${r.slice(0, top).map((id, j) => row(id, j + 1)).join('')}
-        <li class="band"><ol><li class="band-label">mid</li>${r.slice(top + 1, bot).map((id) => row(id)).join('')}</ol></li>
-        ${r.slice(bot + 1).map((id) => row(id)).join('')}
-        <li class="zone-label down">Didn’t like it</li>
-      </ol>
+      <h2>Your tier list</h2>
+      <p class="muted small">Tap a ${media.one} to move it to another tier.</p>
+      ${tierListHtml(r, { size: 'tlbig', captions: true, emptyHint: false })}
     </section>` : ''}`;
 
-  $$('.prow', v).forEach((el) => {
+  $$('.tl-film', v).forEach((el) => {
     el.onclick = () => {
       const m = cat.byId.get(el.dataset.id);
       openLadder(m, (gap) => { snapshot(); store.placeAt(state, m.id, gap); commit(); renderPortfolio(); });
@@ -482,7 +465,8 @@ function renderPortfolio() {
     b.onclick = () => { nextProposal({ cluster: profile.clusters[+b.dataset.cluster] }); go('watch'); };
   });
   setupSearch();
-  if (total + favs.length >= 3) drawMap();
+  bindMalImport(v);
+  if (total >= 3) drawMap();
   hydrate(v);
 }
 
@@ -495,8 +479,8 @@ function setupSearch() {
     if (q.length < 2) { list.innerHTML = ''; return; }
     const hits = [];
     for (const m of cat.movies) { // sorted by fame, so the famous match wins
-      const t = norm(m.t);
-      if (t.includes(q)) hits.push({ m, s: (t.startsWith(q) ? 2 : 0) + (t === q ? 3 : 0) });
+      const t = norm(m.tr ? `${m.t} ${m.tr}` : m.t); // anime: English and romaji titles
+      if (t.includes(q)) hits.push({ m, s: (t.startsWith(q) ? 2 : 0) + (norm(m.t) === q ? 3 : 0) });
       if (hits.length > 60) break;
     }
     hits.sort((a, b) => b.s - a.s);
@@ -540,8 +524,7 @@ function drawMap() {
 
   // axes come from a fixed slice of the catalog, so the map doesn't jump around as you rate
   const pca = mapPca();
-  const rated = [...profile.scores, ...Object.keys(state.favorites).map((id) => [id, 0.9])]
-    .map(([id, s]) => ({ m: cat.byId.get(id), s })).filter((x) => x.m);
+  const rated = [...profile.scores].map(([id, s]) => ({ m: cat.byId.get(id), s })).filter((x) => x.m);
   const ratedPts = rated.map((x) => ({ ...x, p: pca.project(cat.vec(x.m.idx)) }));
   const all = [...pca.pts, ...ratedPts.map((x) => x.p)];
   const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
@@ -591,7 +574,7 @@ function renderNext() {
   const items = state.watch.map((w) => ({ ...w, m: cat.byId.get(w.id) })).filter((x) => x.m).reverse();
   v.innerHTML = `
     <div class="page-head"><h1>Up next</h1>
-      <p class="muted">${items.length ? 'Films you said you’d try. Watched one? Rate it and it moves into your portfolio.' : 'Nothing here yet. When you haven’t seen a suggestion, tap “I’ll watch it”.'}</p></div>
+      <p class="muted">${items.length ? `${media.many[0].toUpperCase() + media.many.slice(1)} you said you’d try. Watched one? Rate it and it moves into your portfolio.` : 'Nothing here yet. When you haven’t seen a suggestion, tap “I’ll watch it”.'}</p></div>
     <div class="next-grid">${items.map(({ m, at }) => `
       <div class="next-item" data-id="${m.id}">
         ${posterHtml(m, 'mid')}
@@ -632,23 +615,22 @@ function renderSettings() {
         <label class="btn ghost small">Import backup<input type="file" id="file-import" accept="application/json" hidden></label>
         ${nSkip ? `<button class="btn ghost small" id="btn-unskip">Clear ${nSkip} “not interested”</button>` : ''}
         ${nSeen ? `<button class="btn ghost small" id="btn-unseen">Forget ${nSeen} “can’t remember”</button>` : ''}
+        ${media.key === 'anime' ? malButton('Import MyAnimeList list', 'btn ghost small') : ''}
         <button class="btn ghost small" id="btn-recal">Calibrate again</button>
         <button class="btn ghost small danger" id="btn-reset">Reset everything</button>
       </div>
     </section>
     <section class="panel prose">
       <h2>How recommendations work</h2>
-      <p>Every film is a point in a <b>30-dimensional taste space</b>: 19 genre axes, era, runtime, fame (how widely it’s known), prestige (awards &amp; nominations) and region of origin.</p>
-      <p>Your ladder turns into a like-score from +1 (top) through 0 (mid) to −1 (bottom). Films you liked are grouped with <b>weighted k-means</b> into taste clusters; films you didn’t like push nearby films away.</p>
-      <p>Each suggestion either <b>explores</b> — a well-known film far from anything you’ve rated, to map your taste — or <b>exploits</b>: it picks one of your clusters and finds the unseen film that sits closest to it and to your favourites in it, avoiding your dislikes and favouring directors you liked. Exploring fades from ~95% to 15% as you rate.</p>
-      <p>The question is always <i>did you like it</i>, never <i>is it good</i>: a film you loved that critics hated belongs at the top.</p>
-      <h2>Data</h2>
-      <p>${cat.movies.length.toLocaleString()} films from <a href="https://www.wikidata.org" target="_blank" rel="noopener">Wikidata</a> (CC0), built ${esc(cat.built || '')}. Posters and plots are loaded live from Wikipedia.</p>
+      <p>Your tiers turn into a like-score: Loved it +1, Good +0.55, Mid 0, Bad −0.55, Hated it −1. ${media.many[0].toUpperCase() + media.many.slice(1)} you liked are grouped with <b>weighted k-means</b> into taste clusters; ones you didn’t like push their neighbours away.</p>
+      <p>Each suggestion is either a <b>random</b> highly rated, widely watched pick (half of them while you’ve rated ten or fewer, fading to 10%), an <b>explore</b> pick far from anything you’ve rated, or an <b>exploit</b> pick: the unseen ${media.one} closest to one of your clusters and your favourites in it.</p>
+      <p>The question is always <i>did you like it</i>, never <i>is it good</i>.</p>
+      ${media.about(cat)}
     </section>`;
   $('#btn-export').onclick = () => {
     const blob = new Blob([JSON.stringify(state, null, 1)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-    a.download = `did-you-watch-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+    a.download = `did-you-watch-${media.key}-${new Date().toISOString().slice(0, 10)}.json`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
   $('#file-import').onchange = async (e) => {
@@ -658,11 +640,36 @@ function renderSettings() {
   };
   const unskip = $('#btn-unskip'); if (unskip) unskip.onclick = () => { snapshot(); state.skipped = {}; commit(); renderSettings(); toast('Cleared.'); };
   const unseen = $('#btn-unseen'); if (unseen) unseen.onclick = () => { snapshot(); state.seen = {}; commit(); renderSettings(); toast('Cleared.'); };
+  bindMalImport(v);
   $('#btn-recal').onclick = () => { state.calibrated = null; calib = null; store.save(state); go('watch'); };
   $('#btn-reset').onclick = () => {
     if (!confirm('Delete your whole portfolio, Up next list and history from this browser?')) return;
     snapshot(); state = store.reset(); refreshProfile(); nextProposal(); toast('Everything reset.'); renderSettings();
   };
+}
+
+// ================================================================= MyAnimeList import
+function malButton(text, cls = 'link-btn') {
+  return `<label class="${cls} mal-import">${text}<input type="file" accept=".xml,.gz,application/xml,application/gzip" hidden></label>`;
+}
+
+function bindMalImport(root) {
+  $$('.mal-import input', root).forEach((input) => {
+    input.onchange = async () => {
+      const f = input.files[0]; if (!f) return;
+      try {
+        const entries = await readMalExport(f);
+        snapshot();
+        const r = applyMalImport(cat, state, entries);
+        if (r.rated >= 10) state.calibrated = state.calibrated || Date.now(); // a list this size calibrates better than the grid
+        calib = null;
+        commit(); nextProposal(); route();
+        toast(`Imported from MyAnimeList: <b>${r.rated}</b> rated, ${r.planned} to Up next, ${r.seen} marked seen`
+          + `${r.kept ? `, ${r.kept} kept as you rated them here` : ''}${r.missing ? `, ${r.missing} not in the catalog` : ''}.`);
+      } catch (e) { toast(esc(e.message), false); }
+      input.value = '';
+    };
+  });
 }
 
 window.addEventListener('resize', () => { if (!$('#view-portfolio').hidden) drawMap(); });

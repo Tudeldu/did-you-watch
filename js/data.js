@@ -54,6 +54,8 @@ export async function loadCatalog(url = 'data/movies.json') {
   const fameP = percentileFn(movies.map((m) => Math.log(m.f)));
   const presP = percentileFn(movies.map((m) => Math.log1p((m.a || 0) + 0.5 * (m.n || 0))));
   const scoreP = percentileFn(movies.filter((m) => m.s != null).map((m) => m.s));
+  // watch count = English Wikipedia page views since 2015 (proxy for how many people watched it)
+  const viewsP = percentileFn(movies.filter((m) => m.v != null).map((m) => Math.log1p(m.v)));
 
   const X = new Float32Array(movies.length * D);
   const byId = new Map();
@@ -65,6 +67,7 @@ export async function loadCatalog(url = 'data/movies.json') {
     for (const g of m.g) X[o + OFF.genre + g] = gw;
     m.fameP = fameP(Math.log(m.f));
     m.yearP = yearP(m.y);
+    m.viewsP = m.v != null ? viewsP(Math.log1p(m.v)) : 0.3;
     // acclaim (critic/audience scores + awards). NOT part of the taste space — only used to
     // put highly rated films first while the recommender is still learning your taste.
     const pres = presP(Math.log1p((m.a || 0) + 0.5 * (m.n || 0)));
@@ -82,8 +85,16 @@ export async function loadCatalog(url = 'data/movies.json') {
     ...regions.map((r) => REGION_NAMES[r] || r),
   ];
 
+  // series: films in release order; each film knows its series and its part number
+  const series = (raw.series || []).map((sr, i) => {
+    const films = sr.films.map((id) => byId.get(id)).filter(Boolean);
+    films.forEach((m, k) => { m.series = i; m.part = k + 1; });
+    return { id: sr.id, t: sr.t, films };
+  });
+
   return {
-    movies, byId, genres, regions, X, D, OFF, dimNames,
+    movies, byId, series,
+    byViews: [...movies].sort((a, b) => (b.v || 0) - (a.v || 0)), genres, regions, X, D, OFF, dimNames,
     built: raw.built,
     vec: (i) => X.subarray(i * D, i * D + D),
     yearAt: (p) => yearP.inverse(p),

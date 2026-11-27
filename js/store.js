@@ -1,20 +1,50 @@
-// Persistence (localStorage) and the ranking -> score mapping.
+// Persistence (localStorage) and the tier list -> score mapping.
 //
-// The ranking is ONE ordered list, best at the top. Two sentinels mark the "mid" band:
-//   [ loved ... liked,  MID_TOP,  meh ... meh,  MID_BOT,  disliked ... hated ]
+// The ranking is ONE ordered list, best first, split into five tiers by four separators:
+//   [ loved…, |good, good…, |mid, mid…, |bad, bad…, |hated, hated… ]
+// Order inside a tier is kept (top of a tier = a bit more liked), so you can fine-tune later.
 
-export const MID_TOP = '|mid-top';
-export const MID_BOT = '|mid-bottom';
-const KEY = 'did-you-watch.v1';
+export const TIERS = [
+  { key: 'loved', label: 'Loved it', score: 1.0 },
+  { key: 'good', label: 'Good', score: 0.55 },
+  { key: 'mid', label: 'Mid', score: 0 },
+  { key: 'bad', label: 'Bad', score: -0.55 },
+  { key: 'hated', label: 'Hated it', score: -1.0 },
+];
+const SEP = { good: '|good', mid: '|mid', bad: '|bad', hated: '|hated' };
+export const isSep = (x) => x.startsWith('|');
+let KEY = 'did-you-watch.v1';
+/** Each media type (movies, anime) keeps its own tier list, history and settings. */
+export function useKey(k) { KEY = k; }
+const VERSION = 2;
 
-// favorites: films picked in calibration as "really loved" (strong likes until placed on the ladder)
 // calibrated: when calibration was done or skipped (null = show it)
-const fresh = () => ({ v: 1, ranking: [MID_TOP, MID_BOT], seen: {}, skipped: {}, watch: [], history: [], ratedAt: {}, favorites: {}, calibrated: null });
+const fresh = () => ({
+  v: VERSION, ranking: [SEP.good, SEP.mid, SEP.bad, SEP.hated],
+  seen: {}, skipped: {}, watch: [], history: [], ratedAt: {}, favorites: {}, calibrated: null,
+});
+
+/** v1 had one ladder with a mid band; split it into the five tiers. */
+function migrate(s) {
+  if (s.v === VERSION) return s;
+  const r = s.ranking || [], top = r.indexOf('|mid-top'), bot = r.indexOf('|mid-bottom');
+  const liked = r.slice(0, top), mid = r.slice(top + 1, bot), disliked = r.slice(bot + 1);
+  const split = (list, frac) => [list.slice(0, Math.ceil(list.length * frac)), list.slice(Math.ceil(list.length * frac))];
+  const [loved, good] = split(liked, 0.4);            // top ~40% of the old liked zone were the "loved" ones
+  const [bad, hated] = split(disliked, 0.6);          // bottom ~40% of the dislikes were the "hated" ones
+  loved.push(...Object.keys(s.favorites || {}).filter((id) => !r.includes(id))); // calibration picks -> Loved it
+  return {
+    ...s, v: VERSION, favorites: {},
+    ranking: [...loved, SEP.good, ...good, SEP.mid, ...mid, SEP.bad, ...bad, SEP.hated, ...hated],
+  };
+}
+
+const valid = (s) => s && Array.isArray(s.ranking) && (s.ranking.includes(SEP.mid) || s.ranking.includes('|mid-top'));
 
 export function load() {
   try {
     const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && Array.isArray(s.ranking) && s.ranking.includes(MID_TOP)) return { ...fresh(), ...s };
+    if (valid(s)) { const m = migrate({ ...fresh(), ...s }); if (m !== s) save(m); return m; }
   } catch { /* fall through */ }
   return fresh();
 }
@@ -27,8 +57,8 @@ export function reset() { const s = fresh(); save(s); return s; }
 
 export function importState(json) {
   const s = JSON.parse(json);
-  if (!s || !Array.isArray(s.ranking) || !s.ranking.includes(MID_TOP) || !s.ranking.includes(MID_BOT)) throw new Error('Not a Did-you-watch backup file.');
-  const merged = { ...fresh(), ...s };
+  if (!valid(s)) throw new Error('Not a Did-you-watch backup file.');
+  const merged = migrate({ ...fresh(), ...s });
   save(merged);
   return merged;
 }
@@ -38,18 +68,44 @@ export function log(state, id, a) {
   if (state.history.length > 400) state.history.splice(0, state.history.length - 400);
 }
 
-/** Map<id, score in [-1, 1]> from ladder position. */
-export function scoresFromRanking(ranking) {
-  const top = ranking.indexOf(MID_TOP), bot = ranking.indexOf(MID_BOT);
-  const above = ranking.slice(0, top), mid = ranking.slice(top + 1, bot), below = ranking.slice(bot + 1);
-  const out = new Map();
-  above.forEach((id, j) => out.set(id, 0.25 + 0.75 * (above.length - j) / above.length));
-  mid.forEach((id, j) => out.set(id, 0.15 - 0.3 * (j + 0.5) / mid.length));
-  below.forEach((id, j) => out.set(id, -(0.25 + 0.75 * (j + 1) / below.length)));
+/** { loved: [ids], good: [...], mid, bad, hated } */
+export function tiers(ranking) {
+  const out = Object.fromEntries(TIERS.map((t) => [t.key, []]));
+  let cur = 'loved';
+  for (const x of ranking) {
+    if (isSep(x)) cur = x.slice(1); else out[cur].push(x);
+  }
   return out;
 }
 
-/** Weak signals that are not ladder ratings. */
+export const ratedCount = (ranking) => ranking.filter((x) => !isSep(x)).length;
+
+/** Gap index right after the last film of a tier (= "add to this tier"). */
+export function tierEndGap(ranking, key) {
+  const i = TIERS.findIndex((t) => t.key === key);
+  const next = TIERS[i + 1];
+  return next ? ranking.indexOf(SEP[next.key]) : ranking.length;
+}
+
+/** Map<id, score in [-1, 1]>: the tier's score, ±0.15 by position inside the tier. */
+export function scoresFromRanking(ranking) {
+  const out = new Map(), t = tiers(ranking);
+  for (const { key, score } of TIERS) {
+    const list = t[key];
+    list.forEach((id, j) => {
+      const s = score + 0.3 * (0.5 - (j + 0.5) / list.length);
+      out.set(id, Math.max(-1, Math.min(1, s)));
+    });
+  }
+  return out;
+}
+
+export function tierOf(ranking, id) {
+  for (const [key, ids] of Object.entries(tiers(ranking))) if (ids.includes(id)) return key;
+  return null;
+}
+
+/** Weak signals that are not ratings. */
 export function signals(state) {
   const out = [];
   state.watch.forEach((w) => out.push({ id: w.id, w: 0.3 }));
@@ -70,13 +126,13 @@ export function placeAt(state, id, gap) {
   state.watch = state.watch.filter((w) => w.id !== id);
 }
 
+/** Add films to the end of a tier (skips ones already rated). */
+export function addToTier(state, ids, key) {
+  ids.filter((id) => !state.ranking.includes(id)).forEach((id) => placeAt(state, id, tierEndGap(state.ranking, key)));
+}
+
 export function unrate(state, id) {
   state.ranking = state.ranking.filter((x) => x !== id);
   delete state.favorites[id];
   delete state.ratedAt[id];
-}
-
-export function zoneOf(ranking, id) {
-  const i = ranking.indexOf(id), top = ranking.indexOf(MID_TOP), bot = ranking.indexOf(MID_BOT);
-  return i < top ? 'liked' : i < bot ? 'mid' : 'disliked';
 }
