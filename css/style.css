@@ -46,8 +46,7 @@ kbd { font: 11px var(--sans); opacity: .55; border: 1px solid currentColor; bord
 /* ------------------------------------------------------------ header */
 .top {
   position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 12px max(16px, calc((100vw - 1040px) / 2)); background: color-mix(in srgb, var(--bg) 85%, transparent);
-  backdrop-filter: blur(10px); border-bottom: 1px solid var(--line);
+  padding: 12px max(16px, calc((100vw - 1040px) / 2)); background: var(--bg); border-bottom: 1px solid var(--line);
 }
 .brand { font: 600 20px var(--display); color: var(--text); text-decoration: none; white-space: nowrap; }
 .brand em { font-weight: 500; }
@@ -89,9 +88,9 @@ main { max-width: 1040px; margin: 0 auto; padding: 28px 16px 120px; }
 /* ------------------------------------------------------------ the card */
 .card {
   display: grid; grid-template-columns: minmax(200px, 300px) 1fr; gap: 40px; align-items: center;
-  animation: rise .35s cubic-bezier(.2, .8, .2, 1);
+  animation: rise .2s ease-out;
 }
-@keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .card.try .eyebrow { color: var(--like); }
 .eyebrow { margin: 0 0 4px; font: italic 500 22px var(--display); color: var(--accent); }
 .title { margin: 0 0 10px; font: 600 clamp(32px, 5.5vw, 56px)/1.04 var(--display); letter-spacing: -.01em; text-wrap: balance; }
@@ -107,7 +106,14 @@ main { max-width: 1040px; margin: 0 auto; padding: 28px 16px 120px; }
   display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
   padding: 2px 8px; border-radius: 6px; margin-right: 4px; background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent);
 }
-.plot { color: var(--muted); max-width: 60ch; margin: 22px 0 14px; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 24px; margin: -14px 0 18px; max-width: 520px; }
+.facts div { min-width: 0; }
+.facts dt { font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.facts dd { margin: 1px 0 0; font-weight: 500; }
+.score { font-weight: 600; color: hsl(calc((var(--p) - 40) * 2.2) 70% 62%); }
+.plot.loading { opacity: .5; }
+.card.try .actions { margin-top: 6px; }
+.plot { color: var(--muted); max-width: 60ch; margin: 0 0 14px; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
 .links { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
 .links a { text-decoration: none; }
 .links a:hover { text-decoration: underline; }
@@ -135,6 +141,7 @@ main { max-width: 1040px; margin: 0 auto; padding: 28px 16px 120px; }
   .card { grid-template-columns: 1fr; gap: 20px; text-align: center; }
   .card-poster { width: min(220px, 52vw, 24vh); margin: 0 auto; }
   .card .chips, .card .actions, .card .links { justify-content: center; }
+  .facts { text-align: left; margin-left: auto; margin-right: auto; }
   .reason, .plot { margin-left: auto; margin-right: auto; }
   .card .actions .btn { flex: 1; min-width: 0; }
   .eyebrow { font-size: 19px; }
@@ -142,7 +149,7 @@ main { max-width: 1040px; margin: 0 auto; padding: 28px 16px 120px; }
 
 /* ------------------------------------------------------------ sheet / ladder */
 .sheet { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-end; justify-content: center; }
-.sheet-backdrop { position: absolute; inset: 0; background: rgba(8, 6, 10, .6); backdrop-filter: blur(3px); animation: fade .2s; }
+.sheet-backdrop { position: absolute; inset: 0; background: rgba(8, 6, 10, .72); animation: fade .2s; }
 .sheet-panel {
   position: relative; width: min(620px, 100%); max-height: min(88vh, 900px); display: flex; flex-direction: column;
   background: var(--panel); border: 1px solid var(--line); border-bottom: 0; border-radius: 22px 22px 0 0; box-shadow: var(--shadow);
@@ -255,3 +262,12 @@ main { max-width: 1040px; margin: 0 auto; padding: 28px 16px 120px; }
 .next-body .meta { margin: 0; }
 .next-body p { margin: 0; }
 .actions.small { gap: 8px; }
+
+/* phones: on "Watch it tonight?" keep the decision buttons in reach while reading */
+@media (max-width: 720px) {
+  .card.try .plot { -webkit-line-clamp: 4; }
+  .card.try .actions {
+    position: sticky; bottom: 0; z-index: 2; margin: 0 -16px; padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, var(--bg) 22%);
+  }
+}

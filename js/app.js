@@ -1,8 +1,8 @@
 import { loadCatalog } from './data.js';
 import * as store from './store.js';
 import { MID_TOP, MID_BOT } from './store.js';
-import { buildProfile, recommend, describeCluster, pca2, escapeHtml as esc } from './recommender.js';
-import { getSummary, cachedSummary, wikiTitle } from './wiki.js';
+import { buildProfile, recommend, describeCluster, pca2, rng, escapeHtml as esc } from './recommender.js';
+import { getSummary, cachedSummary, hasSummary, prefetch, preloadImages, wikiTitle } from './wiki.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -71,15 +71,18 @@ function hue(str) { let h = 0; for (const c of str) h = (h * 31 + c.charCodeAt(0
 
 function posterHtml(m, cls = '') {
   const s = cachedSummary(m);
-  const img = s?.img ? `<img src="${esc(s.img)}" alt="" loading="lazy">` : '';
+  const img = s?.img ? `<img src="${esc(s.img)}" alt="" ${cls === 'big' ? 'fetchpriority="high"' : 'loading="lazy"'}>` : '';
   return `<div class="poster ${cls} ${img ? 'has-img' : ''}" data-poster="${m.id}" style="--h:${hue(m.t)}">
     ${img}<span class="poster-fallback">${esc(m.t)}</span></div>`;
 }
 
 /** Fill in posters (and optional plot) once Wikipedia answers. */
 function hydrate(root = document) {
-  $$('[data-poster]', root).forEach((el) => {
-    if (el.classList.contains('has-img') || el.dataset.loading) return;
+  const els = $$('[data-poster]', root).filter((el) => !el.classList.contains('has-img') && !el.dataset.loading);
+  const plots = $$('[data-plot]', root);
+  // one Wikipedia request per 20 films instead of one per film
+  prefetch([...els.map((el) => el.dataset.poster), ...plots.map((el) => el.dataset.plot)].map((id) => cat.byId.get(id)));
+  els.forEach((el) => {
     const m = cat.byId.get(el.dataset.poster); if (!m) return;
     el.dataset.loading = '1';
     getSummary(m).then((s) => {
@@ -90,7 +93,7 @@ function hydrate(root = document) {
   });
   $$('[data-plot]', root).forEach((el) => {
     const m = cat.byId.get(el.dataset.plot);
-    getSummary(m).then((s) => { if (s?.text) el.textContent = s.text; else el.remove(); });
+    getSummary(m).then((s) => { if (s?.text) { el.textContent = s.text; el.classList.remove('loading'); } else el.remove(); });
   });
 }
 
@@ -117,9 +120,27 @@ function nextProposal(opts = {}) {
   if (due && cat.byId.has(due.id)) {
     current = { movie: cat.byId.get(due.id), mode: 'reminder', reason: 'It’s on your <b>Up next</b> list — did you get to it?' };
   } else {
-    current = recommend(cat, state, profile, opts);
+    current = recommend(cat, state, profile, { ...opts, isReady: hasSummary });
   }
   stage = 'ask';
+}
+
+/** While idle, fetch posters for the films most likely to come next (both modes, every cluster). */
+let warmToken = 0;
+function warmUpcoming() {
+  const token = ++warmToken; // a newer card cancels the previous warm-up
+  const idle = window.requestIdleCallback || ((f) => setTimeout(f, 30));
+  const warm = (list) => prefetch(list).then(() => preloadImages(list));
+  if (current?.alternates) warm(current.alternates.slice(0, 8));
+  // one recommendation pass per idle slot, so a tap is never stuck behind this work
+  const tasks = [{ mode: 'explore' }, ...profile.clusters.map((c) => ({ cluster: c }))];
+  const step = () => {
+    if (token !== warmToken || !tasks.length) return;
+    const r = recommend(cat, state, profile, { ...tasks.shift(), rand: rng(state.history.length) });
+    if (r) warm([r.movie, ...r.alternates.slice(0, 6)]);
+    idle(step);
+  };
+  idle(step);
 }
 
 function renderWatch() {
@@ -129,27 +150,52 @@ function renderWatch() {
     return;
   }
   const m = current.movie;
-  const ask = stage === 'ask';
-  const yes = ask ? 'Yes' : 'I’ll watch it';
-  const no = ask ? (current.mode === 'reminder' ? 'Not yet' : 'No') : 'Another one';
-  v.innerHTML = `
-    <article class="card ${ask ? 'ask' : 'try'}">
-      <div class="card-poster">${posterHtml(m, 'big')}</div>
-      <div class="card-body">
-        <p class="eyebrow">${ask ? 'Did you watch' : 'Watch it tonight?'}</p>
-        <h1 class="title">${esc(m.t)}${ask ? '<span class="q">?</span>' : ''}</h1>
-        <p class="meta">${metaShort(m)}</p>
-        <div class="actions">
-          <button class="btn yes" id="btn-a">${yes}</button>
-          <button class="btn no" id="btn-b">${no}</button>
+  if (stage === 'ask') {
+    v.innerHTML = `
+      <article class="card ask">
+        <div class="card-poster">${posterHtml(m, 'big')}</div>
+        <div class="card-body">
+          <p class="eyebrow">Did you watch</p>
+          <h1 class="title">${esc(m.t)}<span class="q">?</span></h1>
+          <p class="meta">${metaShort(m)}</p>
+          <div class="actions">
+            <button class="btn yes" id="btn-a">Yes</button>
+            <button class="btn no" id="btn-b">${current.mode === 'reminder' ? 'Not yet' : 'No'}</button>
+          </div>
+          <button class="link" id="btn-c">Not interested</button>
         </div>
-        <button class="link" id="btn-c">Not interested</button>
-      </div>
-    </article>`;
+      </article>`;
+  } else {
+    // deciding whether to watch it: give enough to judge
+    const facts = [];
+    if (m.d?.length) facts.push(`<div><dt>Director</dt><dd>${esc(m.d.slice(0, 2).join(' & '))}</dd></div>`);
+    facts.push(`<div><dt>Genre</dt><dd>${esc(cat.genreLabel(m).slice(0, 4).join(', '))}</dd></div>`);
+    if (m.s != null) facts.push(`<div><dt>Critics</dt><dd><span class="score" style="--p:${m.s}">${m.s}</span><span class="muted">/100</span></dd></div>`);
+    facts.push(`<div><dt>Origin</dt><dd>${esc(cat.originLabel(m))}</dd></div>`);
+    v.innerHTML = `
+      <article class="card try">
+        <div class="card-poster">${posterHtml(m, 'big')}</div>
+        <div class="card-body">
+          <p class="eyebrow">Watch it tonight?</p>
+          <h1 class="title">${esc(m.t)}</h1>
+          <p class="meta">${metaShort(m)}</p>
+          <dl class="facts">${facts.join('')}</dl>
+          <p class="plot loading" data-plot="${m.id}">${esc(cachedSummary(m)?.text || 'Loading the plot…')}</p>
+          <div class="links">${links(m)}</div>
+          <div class="actions">
+            <button class="btn yes" id="btn-a">I’ll watch it</button>
+            <button class="btn no" id="btn-b">Another one</button>
+          </div>
+          <button class="link" id="btn-c">Not interested</button>
+        </div>
+      </article>`;
+  }
+  const ask = stage === 'ask';
   $('#btn-a').onclick = ask ? answerYes : tryIt;
   $('#btn-b').onclick = ask ? answerNo : passOn;
   $('#btn-c').onclick = notInterested;
   hydrate(v);
+  warmUpcoming();
 }
 
 function metaShort(m) {
@@ -259,7 +305,7 @@ function openLadder(movie, onPlace) {
   ladder.addEventListener('click', (e) => {
     const g = gapFor(e); if (!g) return;
     g.el.classList.add(`ins-${g.where}`, 'chosen');
-    setTimeout(() => { closeSheet(); onPlace(g.gap); }, 140);
+    setTimeout(() => { closeSheet(); onPlace(g.gap); }, 70);
   });
   const un = $('#btn-unrate', panel);
   if (un) un.onclick = () => { snapshot(); store.unrate(state, movie.id); commit(); closeSheet(); toast(`Removed <b>${esc(movie.t)}</b>.`); route(); };
@@ -401,6 +447,12 @@ function scoreColor(s, alpha = 1) {
   return `rgba(${c.join(',')},${alpha})`;
 }
 
+let pcaCache;
+function mapPca() {
+  if (!pcaCache) { const sample = []; for (let i = 0; i < Math.min(cat.movies.length, 3000); i += 3) sample.push(i); pcaCache = pca2(cat, sample); }
+  return pcaCache;
+}
+
 function drawMap() {
   const canvas = $('#map'); if (!canvas) return;
   const wrap = canvas.parentElement;
@@ -410,8 +462,7 @@ function drawMap() {
   const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
 
   // axes come from a fixed slice of the catalog, so the map doesn't jump around as you rate
-  const sample = []; for (let i = 0; i < Math.min(cat.movies.length, 3000); i += 3) sample.push(i);
-  const pca = pca2(cat, sample);
+  const pca = mapPca();
   const rated = [...profile.scores].map(([id, s]) => ({ m: cat.byId.get(id), s })).filter((x) => x.m);
   const ratedPts = rated.map((x) => ({ ...x, p: pca.project(cat.vec(x.m.idx)) }));
   const all = [...pca.pts, ...ratedPts.map((x) => x.p)];

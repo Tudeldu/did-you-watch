@@ -45,7 +45,12 @@ Prestige describes a film; it only influences you if your own likes correlate wi
 ## Data
 
 `data/movies.json` — ~8,000 films with ≥ 20 Wikipedia language editions, from **[Wikidata](https://www.wikidata.org)** (CC0,
-free to redistribute). Posters and plot summaries load live from the Wikipedia REST API (no key needed).
+free to redistribute), including a combined critic score (Rotten Tomatoes, Metacritic, IMDb, …) that is used to
+put acclaimed films first while the app is still learning your taste.
+
+Posters and plot summaries load live from Wikipedia (no key needed). Wikipedia takes ~1 s per request, so the app
+batches 20 films per request and, while you're reading a card, quietly fetches posters for the films most likely
+to come next. Among near-equal candidates it prefers one whose poster is already loaded.
 
 Rebuild / enlarge the catalog:
 

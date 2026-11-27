@@ -90,7 +90,9 @@ export function recommend(cat, state, profile, opts = {}) {
   const nRated = profile.nRated;
   const pExplore = profile.clusters.length === 0 ? 1 : Math.max(0.15, 0.95 - nRated * 0.06);
   const mode = opts.mode || (opts.cluster ? 'exploit' : null) || (rand() < pExplore ? 'explore' : 'exploit');
-  return mode === 'explore' ? explore(cat, state, profile, exclude, rand) : exploit(cat, profile, exclude, rand, opts.cluster);
+  // films whose poster is already loaded are preferred among near-equal picks (no visible loading)
+  const ready = opts.isReady || (() => true);
+  return mode === 'explore' ? explore(cat, state, profile, exclude, rand, ready) : exploit(cat, profile, exclude, rand, opts.cluster, ready);
 }
 
 export function excludedIds(state) {
@@ -103,7 +105,7 @@ export function excludedIds(state) {
   return ex;
 }
 
-function explore(cat, state, profile, exclude, rand) {
+function explore(cat, state, profile, exclude, rand, ready) {
   // touched = everything you've reacted to; we want well-known films far from all of it
   const touched = [...profile.pos, ...profile.neg].map((p) => cat.vec(p.idx));
   state.history.slice(-25).forEach((h) => { const m = cat.byId.get(h.id); if (m) touched.push(cat.vec(m.idx)); });
@@ -125,9 +127,10 @@ function explore(cat, state, profile, exclude, rand) {
     cands.push({ m, s: Math.sqrt(dmin) * familiar * acclaim + 0.15 * rand() });
   }
   cands.sort((a, b) => b.s - a.s);
-  const pick = cands[Math.floor(rand() * Math.min(6, cands.length))];
+  const top = cands.slice(0, 6);
+  const pick = top.length && pickWeighted(top, (c) => (ready(c.m) ? 1 : 0.15), rand);
   return pick && {
-    movie: pick.m, mode: 'explore',
+    movie: pick.m, mode: 'explore', alternates: cands.slice(0, 14).map((c) => c.m),
     reason: profile.nRated < 3 ? 'Mapping your taste with a well-known film.' : 'Charting a corner of the map you haven’t rated yet.',
   };
 }
@@ -135,7 +138,7 @@ function explore(cat, state, profile, exclude, rand) {
 /** 1 while the profile is empty, fading to 0 at ~25 rated films. */
 const learning = (profile) => Math.max(0, 1 - profile.nRated / 25);
 
-function exploit(cat, profile, exclude, rand, forced) {
+function exploit(cat, profile, exclude, rand, forced, ready) {
   const learn = learning(profile);
   const cluster = forced || pickWeighted(profile.clusters, (c) => Math.pow(c.mass, 0.7), rand);
   const N = cat.movies.length;
@@ -176,13 +179,13 @@ function exploit(cat, profile, exclude, rand, forced) {
   const top = shortlist.slice(0, 8);
   if (!top.length) return null;
   const best = top[0].s;
-  const pick = pickWeighted(top, (c) => Math.exp((c.s - best) / 0.08), rand);
+  const pick = pickWeighted(top, (c) => Math.exp((c.s - best) / 0.08) * (ready(c.m) ? 1 : 0.3), rand);
 
   const names = pick.near.map((n) => cat.movies[n.idx].t);
   let reason = `From your “${describeCluster(cat, cluster)}” cluster`;
   if (names.length) reason += ` — close to ${names.map((t) => `<b>${escapeHtml(t)}</b>`).join(' and ')}`;
   if (pick.dir > 0.3) reason += `. Same director as something you liked`;
-  return { movie: pick.m, mode: 'exploit', reason: reason + '.', cluster };
+  return { movie: pick.m, mode: 'exploit', reason: reason + '.', cluster, alternates: shortlist.slice(0, 14).map((c) => c.m) };
 }
 
 // ------------------------------------------------------------ describing clusters

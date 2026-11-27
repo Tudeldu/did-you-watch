@@ -24,6 +24,11 @@ export const REGION_NAMES = {
   southasia: 'South Asian & Iranian', latam: 'Latin American', other: 'World',
 };
 
+const ORIGIN_NAMES = {
+  us: 'USA / Canada', uk: 'UK, Ireland & Commonwealth', europe: 'Europe', eastasia: 'East Asia',
+  southasia: 'South Asia & Iran', latam: 'Latin America', other: 'Elsewhere',
+};
+
 function percentileFn(values) {
   const s = Float64Array.from(values).sort();
   const n = s.length;
@@ -83,6 +88,7 @@ export async function loadCatalog(url = 'data/movies.json') {
     vec: (i) => X.subarray(i * D, i * D + D),
     yearAt: (p) => yearP.inverse(p),
     genreLabel: (m) => m.g.map((g) => GENRE_NAMES[genres[g]] || genres[g]),
+    originLabel: (m) => ORIGIN_NAMES[regions[m.o]] || regions[m.o],
   };
 }
 
