@@ -106,6 +106,7 @@ export async function loadAnime(url = 'data/anime.json') {
 
   return {
     kind: 'anime', movies, byId, byMal, series, genres, X, D, OFF, dimNames, describe,
+    services: raw.services || [],  // streaming services AniList lists (no per-country info)
     byViews: [...movies].sort((a, b) => b.p - a.p),
     built: raw.built,
     vec: (i) => X.subarray(i * D, i * D + D),

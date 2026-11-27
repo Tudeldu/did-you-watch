@@ -14,6 +14,7 @@ Fields per show (short keys keep the file small):
   d   main studios       p    popularity = AniList users with it on their list (the "watch count")
   s   average score      c    country index         img cover image (path on AniList's CDN)
   q   series index (sequel/prequel chain)
+  w   streaming services (indices into "services"; AniList lists them without a country)
 """
 import json, re, sys, time, urllib.request
 from collections import Counter, defaultdict
@@ -21,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "data" / "anime.json"
-CACHE = Path(__file__).resolve().parent / ".cache" / "anilist"
+CACHE = Path(__file__).resolve().parent / ".cache" / "anilist-v2"
 UA = "did-you-watch-dataset-builder/1.0 (static anime recommender; python urllib)"
 IMG_PREFIX = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/"
 
@@ -30,7 +31,7 @@ media(type:ANIME,sort:POPULARITY_DESC,isAdult:false,format_in:[TV,TV_SHORT,MOVIE
  id idMal title{romaji english} format episodes duration source(version:3)
  seasonYear startDate{year month} genres tags{name rank category isMediaSpoiler}
  studios(isMain:true){nodes{name}} popularity averageScore countryOfOrigin coverImage{large}
- relations{edges{relationType node{id type}}}}}}"""
+ relations{edges{relationType node{id type}}} externalLinks{site type isDisabled}}}}"""
 
 FORMATS = ["TV", "MOVIE", "OVA", "ONA", "SPECIAL", "TV_SHORT"]
 SOURCES = ["ORIGINAL", "MANGA", "LIGHT_NOVEL", "WEB", "NOVEL", "GAME", "OTHER"]
@@ -88,6 +89,14 @@ def main():
     themes = [n for n, _ in tag_freq.most_common(N_THEMES)]
     print("themes:", themes)
 
+    def streams(m):
+        alias = {"Prime Video": "Amazon Prime Video", "Disney Plus": "Disney+", "HBO Max": "Max"}
+        return sorted({alias.get(l["site"], l["site"]) for l in m.get("externalLinks") or []
+                       if l["type"] == "STREAMING" and not l["isDisabled"]})
+    svc_freq = Counter(site for m in raw for site in streams(m))
+    services = [n for n, k in svc_freq.most_common() if k >= 15]  # rare regional sites are dropped
+    print("services:", services)
+
     ids = {m["id"] for m in raw}
     out = []
     for m in raw:
@@ -121,6 +130,9 @@ def main():
         img = (m["coverImage"] or {}).get("large") or ""
         if img.startswith(IMG_PREFIX):
             rec["img"] = img[len(IMG_PREFIX):]
+        w = [services.index(x) for x in streams(m) if x in services]
+        if w:
+            rec["w"] = w
         rec["_rel"] = [e["node"]["id"] for e in m["relations"]["edges"]
                        if e["relationType"] in ("SEQUEL", "PREQUEL") and e["node"]["id"] in ids]
         rec["_date"] = (m["startDate"]["year"], m["startDate"].get("month") or 12)
@@ -158,7 +170,7 @@ def main():
 
     payload = {"source": "AniList (https://anilist.co) — MyAnimeList ids included", "built": time.strftime("%Y-%m-%d"),
                "imgPrefix": IMG_PREFIX, "genres": genres, "themes": themes, "demographics": DEMOGRAPHICS,
-               "formats": FORMATS, "sources": SOURCES, "countries": COUNTRIES, "series": series, "movies": out}
+               "formats": FORMATS, "sources": SOURCES, "services": services, "countries": COUNTRIES, "series": series, "movies": out}
     OUT.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"wrote {len(out)} shows -> {OUT} ({OUT.stat().st_size // 1024} KB)")
 

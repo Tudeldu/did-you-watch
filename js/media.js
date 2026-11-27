@@ -74,7 +74,14 @@ const anime = {
   // covers ship with the catalog (always instant); the big card gets AniList's large size
   posterUrl: (m, big) => (big ? m.imgUrl?.replace('/medium/', '/large/') : m.imgUrl),
   isReady: () => true,
-  summary: async (m) => { await (descInflight.get(m.id) || animeDescriptions([m])); return { text: desc[m.id] || '' }; },
+  summary: async (m) => {
+    await (descInflight.get(m.id) || animeDescriptions([m]));
+    if (desc[m.id] == null) { // rate-limited or offline: one more try after a pause
+      await new Promise((r) => setTimeout(r, 2500));
+      await (descInflight.get(m.id) || animeDescriptions([m]));
+    }
+    return { text: desc[m.id] || '' };
+  },
   cachedText: (m) => desc[m.id] || '',
   warm: (list) => animeDescriptions(list),
   needsPosterFetch: false,

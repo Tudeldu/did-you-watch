@@ -86,7 +86,9 @@ export function buildProfile(cat, state) {
 // ------------------------------------------------------------ recommending
 export function recommend(cat, state, profile, opts = {}) {
   const rand = opts.rand || Math.random;
-  const exclude = excludedIds(cat, state);
+  const seen = excludedIds(cat, state);
+  // optional filter (e.g. "only what's on my streaming services"): films it rejects are never proposed
+  const exclude = opts.allow ? { has: (id) => seen.has(id) || !opts.allow(cat.byId.get(id)) } : seen;
   const n = profile.nRated;
   // Of what's left after random picks: explore (map new ground) vs exploit (your clusters)
   const pExplore = profile.clusters.length === 0 ? 1 : Math.max(0.15, 0.8 - n * 0.04);

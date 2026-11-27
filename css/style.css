@@ -371,3 +371,40 @@ body[data-media="anime"] { --accent: #ff7ab6; }
 @media (max-width: 560px) { .brand-wrap { justify-content: space-between; } }
 .link-btn { color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; font-weight: 600; }
 .calib-import { margin-top: 10px; font-size: 14px; }
+
+/* ------------------------------------------------------------ streaming filter */
+.filter-bar { display: flex; justify-content: flex-end; margin: -12px 0 14px; }
+.filter-pill {
+  display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: 13px; font-weight: 600;
+}
+.filter-pill:hover { color: var(--text); }
+.filter-pill.on { color: var(--text); border-color: color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+.filter-icon { font-size: 9px; color: var(--accent); }
+@media (max-width: 720px) { .filter-bar { justify-content: center; margin-top: -10px; } }
+
+.filter-panel .filter-sheet { padding: 14px 18px; overflow-y: auto; }
+.region { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 14px; }
+.region select, .key-input {
+  font: inherit; color: var(--text); background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+}
+.key-input { width: 100%; font-size: 15px; }
+.key-msg { color: var(--dis); min-height: 1.2em; margin: 8px 0 0; }
+.svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.svc-toggle {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; cursor: pointer; text-align: left;
+  background: var(--bg-2); border: 1.5px solid var(--line); color: var(--text); font-size: 13px; font-weight: 600;
+}
+.svc-toggle img { width: 28px; height: 28px; border-radius: 7px; flex: none; }
+.svc-dot { width: 28px; height: 28px; border-radius: 7px; flex: none; background: hsl(var(--h) 55% 45%); }
+.svc-toggle.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--bg-2)); }
+.filter-foot { display: flex; gap: 10px; align-items: center; padding-top: 12px; }
+.filter-foot .link { padding: 0; margin-left: auto; }
+
+.where { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -6px 0 16px; }
+.where-label { font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); margin-right: 4px; }
+.svc { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px 3px 3px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--line); font-size: 12px; font-weight: 600; }
+.svc:not(:has(img)) { padding-left: 9px; }
+.svc img { width: 20px; height: 20px; border-radius: 50%; }
+.svc.mine { border-color: var(--accent); }
+@media (max-width: 720px) { .where { justify-content: center; } }

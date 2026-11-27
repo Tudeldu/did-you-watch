@@ -1,5 +1,6 @@
 import { currentMedia, switchMedia, MEDIA } from './media.js';
 import { readMalExport, applyMalImport } from './malimport.js';
+import * as streaming from './streaming.js';
 import * as store from './store.js';
 import { TIERS, tiers, tierEndGap, ratedCount } from './store.js';
 import { buildProfile, recommend, describeCluster, pca2, rng, acclaimedPool, excludedIds, escapeHtml as esc } from './recommender.js';
@@ -30,7 +31,9 @@ let undoSnapshot = null;
     return;
   }
   state = store.load();
+  state.filter = state.filter || { on: false, region: null, services: [] };
   refreshProfile();
+  if (media.key === 'movies' && state.filter.on) loadAvailability(); // runs in the background
   window.addEventListener('hashchange', route);
   document.addEventListener('keydown', onKey);
   $('#sheet').addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeSheet(); });
@@ -115,7 +118,7 @@ function nextProposal(opts = {}) {
   if (due && cat.byId.has(due.id)) {
     current = { movie: cat.byId.get(due.id), mode: 'reminder', reason: 'It’s on your <b>Up next</b> list — did you get to it?' };
   } else {
-    current = recommend(cat, state, profile, { ...opts, isReady: media.isReady });
+    current = recommend(cat, state, profile, { ...opts, isReady: media.isReady, allow: filterAllow() });
   }
   stage = 'ask';
 }
@@ -124,17 +127,24 @@ function nextProposal(opts = {}) {
 let warmToken = 0;
 function warmUpcoming() {
   const token = ++warmToken; // a newer card cancels the previous warm-up
+  if (!media.needsPosterFetch) {
+    // anime: covers ship with the catalog, only plots are fetched — one batched request per card
+    // (AniList allows ~30 requests a minute)
+    media.warm([current?.movie, ...(current?.alternates || []).slice(0, 30)].filter(Boolean));
+    return;
+  }
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 30));
   const warm = media.warm;
   if (current?.alternates) warm(current.alternates.slice(0, 8));
   // a random handful of the acclaimed pool, so random picks have their poster ready as well
-  const pool = acclaimedPool(cat, excludedIds(cat, state));
+  const allow = filterAllow();
+  const pool = acclaimedPool(cat, excludedIds(cat, state)).filter((m) => !allow || allow(m));
   warm(Array.from({ length: Math.min(6, pool.length) }, () => pool[Math.floor(Math.random() * pool.length)]));
   // one recommendation pass per idle slot, so a tap is never stuck behind this work
   const tasks = [{ mode: 'explore' }, ...profile.clusters.map((c) => ({ cluster: c }))];
   const step = () => {
     if (token !== warmToken || !tasks.length) return;
-    const r = recommend(cat, state, profile, { ...tasks.shift(), rand: rng(state.history.length) });
+    const r = recommend(cat, state, profile, { ...tasks.shift(), rand: rng(state.history.length), allow: filterAllow() });
     if (r) warm([r.movie, ...r.alternates.slice(0, 6)]);
     idle(step);
   };
@@ -230,7 +240,10 @@ function renderWatch() {
   const v = $('#view-watch');
   if (!state.calibrated) { renderCalibration(v); return; }
   if (!current) {
-    v.innerHTML = `<div class="empty"><h2>You’ve been through the whole catalog.</h2><p class="muted">Impressive. Clear your “not interested” ${media.many} in settings to see them again.</p></div>`;
+    v.innerHTML = filterBar() + (filterAllow()
+      ? `<div class="empty"><h2>Nothing left on your services.</h2><p class="muted">Every ${media.one} we’d suggest that’s on them, you’ve already answered. Add a service or turn the filter off.</p></div>`
+      : `<div class="empty"><h2>You’ve been through the whole catalog.</h2><p class="muted">Impressive. Clear your “not interested” ${media.many} in settings to see them again.</p></div>`);
+    bindFilterBar(v);
     return;
   }
   const m = current.movie;
@@ -260,6 +273,7 @@ function renderWatch() {
           <h1 class="title">${esc(m.t)}</h1>
           <p class="meta">${metaShort(m)}</p>${seriesTag(m)}
           <dl class="facts">${facts.join('')}</dl>
+          <p class="where" id="where" hidden></p>
           <p class="plot loading" data-plot="${m.id}">${esc(media.cachedText(m) || 'Loading the plot…')}</p>
           <div class="links">${links(m)}</div>
           <div class="actions">
@@ -274,6 +288,9 @@ function renderWatch() {
   $('#btn-a').onclick = ask ? answerYes : tryIt;
   $('#btn-b').onclick = ask ? answerNo : passOn;
   $('#btn-c').onclick = notInterested;
+  v.insertAdjacentHTML('afterbegin', filterBar());
+  bindFilterBar(v);
+  if (stage === 'try') showWhere(m);
   hydrate(v);
   warmUpcoming();
 }
@@ -646,6 +663,160 @@ function renderSettings() {
     if (!confirm('Delete your whole portfolio, Up next list and history from this browser?')) return;
     snapshot(); state = store.reset(); refreshProfile(); nextProposal(); toast('Everything reset.'); renderSettings();
   };
+}
+
+// ================================================================= streaming filter
+// state.filter = { on, region, services: [{ id, name, logo }] }  (per media: movies use TMDB provider ids
+// and a country; anime use the service names AniList lists, which carry no country)
+let avail = null;          // movies: Map(providerId -> Set(tmdbId)) once loaded
+let availProgress = '';    // "Netflix 40/120" while loading
+
+function filterAllow() {
+  const f = state.filter;
+  if (!f?.on || !f.services.length) return null;
+  if (media.key === 'anime') {
+    const sel = new Set(f.services.map((x) => cat.services.indexOf(x.id)));
+    return (m) => !!m.w?.some((i) => sel.has(i));
+  }
+  if (!avail) return null; // still loading: don't block suggestions
+  return (m) => !!m.m && f.services.some((x) => avail.get(x.id)?.has(m.m));
+}
+
+async function loadAvailability() {
+  const f = state.filter;
+  avail = null;
+  if (!f.on || !f.services.length || !streaming.tmdbKey.get()) return;
+  const map = new Map();
+  try {
+    for (const x of f.services) {
+      availProgress = `Loading ${x.name}…`; updateFilterBar();
+      map.set(x.id, await streaming.availability(f.region, x.id, (p, n) => { availProgress = `Loading ${x.name} ${Math.round((100 * p) / n)}%`; updateFilterBar(); }));
+    }
+    avail = map;
+  } catch (e) {
+    toast(`Couldn’t load streaming data: ${esc(e.message)}`, false);
+  }
+  availProgress = '';
+  if (!$('#view-watch').hidden && state.calibrated && stage === 'ask') { nextProposal(); renderWatch(); } else updateFilterBar();
+}
+
+function filterLabel() {
+  const f = state.filter;
+  if (availProgress) return availProgress;
+  if (!f?.on || !f.services.length) return 'All services';
+  const names = f.services.map((x) => x.name);
+  return `On ${names.slice(0, 2).join(', ')}${names.length > 2 ? ` +${names.length - 2}` : ''}`;
+}
+const filterBar = () => `<div class="filter-bar"><button class="filter-pill ${state.filter?.on ? 'on' : ''}" id="btn-filter">
+  <span class="filter-icon" aria-hidden="true">▶</span><span id="filter-label">${esc(filterLabel())}</span></button></div>`;
+function updateFilterBar() { const l = $('#filter-label'); if (l) l.textContent = filterLabel(); }
+function bindFilterBar(root) { const b = $('#btn-filter', root); if (b) b.onclick = openFilter; }
+
+async function showWhere(m) {
+  const el = $('#where'); if (!el) return;
+  let list = [];
+  if (media.key === 'anime') {
+    list = (m.w || []).map((i) => ({ name: cat.services[i] }));
+  } else if (m.m && streaming.tmdbKey.get()) {
+    try { list = await streaming.whereToWatch(m.m, state.filter.region || streaming.defaultRegion()); } catch { return; }
+  } else return;
+  if ($('#where') !== el) return; // card changed meanwhile
+  const mine = new Set((state.filter.services || []).map((x) => x.name));
+  el.innerHTML = list.length
+    ? `<span class="where-label">${media.key === 'anime' ? 'Streams on' : `Streaming in ${esc(state.filter.region || streaming.defaultRegion())}`}</span>`
+      + list.map((x) => `<span class="svc ${mine.has(x.name) ? 'mine' : ''}">${x.logo ? `<img src="${streaming.logoUrl(x.logo)}" alt="">` : ''}${esc(x.name)}</span>`).join('')
+    : `<span class="where-label">Not on a streaming subscription${media.key === 'anime' ? '' : ` in ${esc(state.filter.region || streaming.defaultRegion())}`} right now</span>`;
+  el.hidden = false;
+}
+
+async function openFilter() {
+  const f = state.filter;
+  if (media.key === 'movies' && !streaming.tmdbKey.get()) return openKeyForm();
+  const picked = new Set(f.services.map((x) => x.id));
+  let region = f.region || streaming.defaultRegion();
+  let options = [], regions = [];
+  if (media.key === 'anime') {
+    options = cat.services.map((name) => ({ id: name, name }));
+  } else {
+    openSheet('<div class="filter-sheet"><p class="muted">Loading streaming services…</p></div>', 'filter-panel');
+    try { [regions, options] = await Promise.all([streaming.regions(), streaming.providers(region)]); }
+    catch (e) { closeSheet(); toast(esc(e.message), false); if (/key/i.test(e.message)) openKeyForm(); return; }
+  }
+  const render = () => {
+    openSheet(`
+      <header class="ladder-head">
+        <div><h2 id="sheet-title">Your streaming services</h2>
+        <p class="muted">Suggestions will only be ${media.many} on at least one of these.${media.key === 'anime'
+          ? ' AniList doesn’t say which country a service carries a show in, so availability can differ where you live.'
+          : ' Availability by JustWatch, via TMDB.'}</p></div>
+        <button class="icon-btn" data-close aria-label="Close">✕</button>
+      </header>
+      <div class="filter-sheet">
+        ${media.key === 'movies' ? `<label class="region">Country
+          <select id="f-region">${regions.map((r) => `<option value="${r.code}" ${r.code === region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>` : ''}
+        <div class="svc-grid">${options.slice(0, media.key === 'movies' ? 30 : 40).map((o) => `
+          <button class="svc-toggle ${picked.has(o.id) ? 'on' : ''}" data-id="${esc(String(o.id))}">
+            ${o.logo ? `<img src="${streaming.logoUrl(o.logo)}" alt="">` : `<span class="svc-dot" style="--h:${hue(o.name)}"></span>`}<span>${esc(o.name)}</span>
+          </button>`).join('')}</div>
+      </div>
+      <footer class="ladder-foot filter-foot">
+        <button class="btn yes small" id="f-apply">Apply</button>
+        <button class="btn ghost small" id="f-clear">Show everything</button>
+        ${media.key === 'movies' ? '<button class="link" id="f-key">Change TMDB key</button>' : ''}
+      </footer>`, 'filter-panel');
+    $$('.svc-toggle').forEach((b) => {
+      b.onclick = () => {
+        const id = media.key === 'movies' ? +b.dataset.id : b.dataset.id;
+        picked.has(id) ? picked.delete(id) : picked.add(id);
+        b.classList.toggle('on');
+      };
+    });
+    const sel = $('#f-region');
+    if (sel) sel.onchange = async () => { region = sel.value; picked.clear(); options = await streaming.providers(region); render(); };
+    $('#f-apply').onclick = () => applyFilter(options.filter((o) => picked.has(o.id)), region);
+    $('#f-clear').onclick = () => applyFilter([], region);
+    const k = $('#f-key'); if (k) k.onclick = openKeyForm;
+  };
+  render();
+}
+
+function applyFilter(services, region) {
+  state.filter = { on: services.length > 0, region, services: services.map(({ id, name, logo }) => ({ id, name, logo })) };
+  store.save(state);
+  closeSheet();
+  if (media.key === 'movies') { avail = null; loadAvailability(); }
+  if (stage === 'try') stage = 'ask';
+  nextProposal(); renderWatch();
+}
+
+function openKeyForm() {
+  openSheet(`
+    <header class="ladder-head">
+      <div><h2 id="sheet-title">Connect TMDB for streaming data</h2>
+      <p class="muted">Which service streams which film in your country comes from TMDB (data by JustWatch). It needs a free
+      API key: create a TMDB account, then <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">Settings → API</a>
+      and copy the <b>API Key</b> or the <b>API Read Access Token</b>.</p>
+      <p class="muted small">The key is stored only in this browser and only sent to TMDB.</p></div>
+      <button class="icon-btn" data-close aria-label="Close">✕</button>
+    </header>
+    <div class="filter-sheet">
+      <input type="password" id="tmdb-key" class="key-input" placeholder="Paste your TMDB key" value="${esc(streaming.tmdbKey.get())}" autocomplete="off">
+      <p class="key-msg small" id="key-msg"></p>
+    </div>
+    <footer class="ladder-foot filter-foot">
+      <button class="btn yes small" id="key-save">Save key</button>
+      ${streaming.tmdbKey.get() ? '<button class="btn ghost small" id="key-remove">Remove key</button>' : ''}
+    </footer>`, 'filter-panel');
+  $('#key-save').onclick = async () => {
+    const val = $('#tmdb-key').value.trim(), msg = $('#key-msg');
+    if (!val) return;
+    const old = streaming.tmdbKey.get();
+    streaming.tmdbKey.set(val); msg.textContent = 'Checking…';
+    try { await streaming.testKey(); openFilter(); }
+    catch (e) { streaming.tmdbKey.set(old); msg.textContent = e.message; }
+  };
+  const rm = $('#key-remove');
+  if (rm) rm.onclick = () => { streaming.tmdbKey.set(''); applyFilter([], state.filter.region); };
 }
 
 // ================================================================= MyAnimeList import

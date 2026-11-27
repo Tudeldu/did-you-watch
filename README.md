@@ -41,6 +41,19 @@ other unscored → seen; Plan to Watch → Up next. Shows you already rated here
 Data: `data/anime.json`, the 5,000 most popular anime from [AniList](https://anilist.co) (`python tools/build_anime.py`),
 each linked to its MyAnimeList id. (MAL's own API needs a client id, and Jikan, the free MAL proxy, is often down.)
 
+## Streaming filter
+
+The pill above each suggestion (“All services” / “On Netflix, …”) limits suggestions to what's on your services.
+Every pick (random, explore, exploit) respects it, and “Watch it tonight?” shows where the title streams.
+
+- **Movies:** availability per country comes from [TMDB](https://www.themoviedb.org) (data by JustWatch). TMDB needs a
+  free API key; the site is static, so a key in the repo would be public. Instead you paste your own key in the app
+  (themoviedb.org → Settings → API). It stays in your browser's localStorage and is only sent to TMDB. For each
+  service the app asks TMDB for everything it streams in your country (subscription, free or with ads) and caches the
+  list for 3 days.
+- **Anime:** the streaming services AniList lists for each show are bundled in `data/anime.json` (no key). AniList
+  doesn't say which country a service carries a show in, so availability can differ where you live.
+
 ## The recommender
 
 ### Dimensions (30-d taste space)
